@@ -97,7 +97,8 @@ test("long reports preserve newlines and Unicode, advertise continuation, and re
 	assert.equal(payload.result, `${"a".repeat(11_998)}\n`);
 	assert.equal(payload.nextResultOffset, 11_999);
 	assert.equal(payload.truncated, true);
-	assert.match(payload.readMore, /inspect_subagent/);
+	assert.match(payload.readMore, /manage_subagents/);
+	assert.match(payload.readMore, /inspect/);
 	assert.match(payload.readMore, /runId/);
 	assert.equal(messages[0].message.details.outcome, outcome);
 });

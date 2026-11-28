@@ -1,56 +1,22 @@
-import { RESULT_PAGE_CHARS } from "./text";
-
 interface ToolCopy {
 	label: string;
 	description: string;
-	promptSnippet: string;
-	promptGuidelines?: string[];
+	promptGuidelines: string[];
 }
 
 export const TOOL_COPY = {
 	spawn_subagent: {
 		label: "Spawn Subagent",
 		description:
-			"Create a session-scoped subagent with its own independent context window. Provide a task to start work immediately, or omit it to create an idle worker without a model call.",
-		promptSnippet: "Spawn an independent worker, optionally starting a task. Omit task to keep it idle.",
+			"Create a session-scoped worker with its own context. Pass task to start it immediately, or omit task to leave it idle.",
+		promptGuidelines: ["Only call spawn_subagent when the user asks to delegate work or create workers."],
+	},
+	manage_subagents: {
+		label: "Manage Subagents",
+		description: "Manage existing session subagents: list, inspect, message, wait, or stop.",
 		promptGuidelines: [
-			"Use spawn_subagent when a task can run independently in a separate context window.",
-			"Subagents do not share context with the parent or with each other.",
-			"Workers independently discover configured tools and providers. Check enabled and missing tools in the spawn result before assigning work that depends on a capability.",
-			"When asked to keep workers ready or on standby, omit task. Do not assign a readiness acknowledgment task. Start an idle worker later with message_subagent.",
-			"When the user wants a specific subagent name or role label, set the optional name field to that brief label.",
-			"Completion reports from workers arrive on their own and start a new turn when you are idle. While workers run, end your turn instead of waiting, so the user can keep talking to you.",
-			"Use await_subagents only when you cannot continue without the workers' results, such as combining several results in one answer, or when the user asks you to wait. Messages the user sends are held until await_subagents returns.",
-			"Do not use spawn_subagent as a probe or test. If the goal is to inspect, wait on, message, or stop an existing subagent, use those tools directly.",
+			"Worker completion reports arrive automatically; only use manage_subagents with action wait when you need results now or the user asks you to wait.",
 		],
-	},
-	list_subagents: {
-		label: "List Subagents",
-		description: "List all active subagents in the current session.",
-		promptSnippet: "List known subagents and their statuses.",
-	},
-	inspect_subagent: {
-		label: "Inspect Subagent",
-		description: `Inspect a subagent's status and actual capabilities. Optionally read the last result in ${RESULT_PAGE_CHARS.toLocaleString("en-US")}-character pages or include a recent transcript tail.`,
-		promptSnippet:
-			"Inspect worker status and capabilities, or read its full result with includeResult and resultOffset.",
-	},
-	message_subagent: {
-		label: "Message Subagent",
-		description:
-			"Send an instruction to a subagent. Starts an idle worker or continues a completed worker. If it is already running, the message steers its current work.",
-		promptSnippet: "Start an idle worker, continue a completed worker, or steer a busy worker.",
-	},
-	await_subagents: {
-		label: "Await Subagents",
-		description:
-			"Wait until the named subagents, or all running ones, finish. With timeoutMs, return when it expires and list the workers still running.",
-		promptSnippet: "Block until running subagents finish. Only when you need their results now.",
-	},
-	stop_subagent: {
-		label: "Stop Subagent",
-		description: "Stop a subagent and remove it from the roster.",
-		promptSnippet: "Stop a subagent and clear it from the active subagent list.",
 	},
 } satisfies Record<string, ToolCopy>;
 
@@ -72,8 +38,8 @@ export const WORKER_SYSTEM_PROMPT = [
 export const LATE_STEER_TURN_MESSAGE = "The parent sent another instruction as you finished.";
 
 export const READ_MORE_HINT =
-	"Use inspect_subagent with includeResult: true, this runId, and resultOffset: nextResultOffset.";
+	'Use manage_subagents with request: { action: "inspect", name: "<agent>", includeResult: true, runId: <runId>, resultOffset: <nextResultOffset> }.';
 
 export function timeoutMessage(duration: string): string {
-	return `Timed out after ${duration}. Its conversation is intact; send a follow-up with message_subagent to continue.`;
+	return `Timed out after ${duration}. Its conversation is intact; send a follow-up with manage_subagents (action: "message") to continue.`;
 }

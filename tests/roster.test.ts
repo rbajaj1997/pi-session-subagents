@@ -7,14 +7,7 @@ import { Roster, type SpawnOptions } from "../src/roster";
 import type { WorkerSessionOptions } from "../src/worker-session";
 import { ControlledSession } from "./helpers/session";
 
-const SUBAGENT_TOOLS = [
-	"spawn_subagent",
-	"list_subagents",
-	"inspect_subagent",
-	"message_subagent",
-	"await_subagents",
-	"stop_subagent",
-];
+const SUBAGENT_TOOLS = ["spawn_subagent", "manage_subagents"];
 
 function setup(t: TestContext, { parentTools = ["read", "bash", ...SUBAGENT_TOOLS], idle = true } = {}) {
 	const created: { options: WorkerSessionOptions; session: ControlledSession }[] = [];

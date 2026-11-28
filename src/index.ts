@@ -1,9 +1,13 @@
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { isSubagentTool, TOOL_NAMES } from "./copy";
 import { registerReportDelivery } from "./report";
 import { Roster } from "./roster";
 import { subagentTools } from "./tools";
 import { openInspector } from "./ui/conversation-viewer";
+
+const packageDir = dirname(dirname(fileURLToPath(import.meta.url)));
 
 export default function (pi: ExtensionAPI) {
 	const roster = new Roster(pi);
@@ -12,6 +16,9 @@ export default function (pi: ExtensionAPI) {
 		const others = pi.getActiveTools().filter((name) => !isSubagentTool(name));
 		pi.setActiveTools(enabled ? [...others, ...TOOL_NAMES] : others);
 	}
+
+	// Register via resources_discover (not package.json pi.skills) so workers skip it when this extension is filtered out.
+	pi.on("resources_discover", () => ({ skillPaths: [join(packageDir, "skills")] }));
 
 	for (const tool of subagentTools(roster)) pi.registerTool(tool);
 	registerReportDelivery(pi, roster.reports);
@@ -24,11 +31,11 @@ export default function (pi: ExtensionAPI) {
 
 	pi.registerCommand("subagents", {
 		description:
-			"Use 'on' to enable the subagent tools, 'off' to stop all workers and disable them, or pass a request to enable them and send it",
+			"Use 'off' to stop all workers and disable subagent tools, 'on' to re-enable them, or pass a request to ensure they are enabled and send it",
 		handler: async (args, ctx) => {
 			const request = args?.trim() || "";
 			if (!request) {
-				if (ctx.hasUI) ctx.ui.notify("Usage: /subagents on, /subagents off, or /subagents <request>", "info");
+				if (ctx.hasUI) ctx.ui.notify("Usage: /subagents off, /subagents on, or /subagents <request>", "info");
 				return;
 			}
 			const command = request.toLowerCase();
@@ -39,14 +46,18 @@ export default function (pi: ExtensionAPI) {
 					await ctx.waitForIdle();
 					setEnabled(false);
 				}
-				if (ctx.hasUI) ctx.ui.notify("Subagent mode off. All subagents stopped and tools disabled.", "info");
+				if (ctx.hasUI) ctx.ui.notify("All subagents stopped and subagent tools disabled.", "info");
 				return;
 			}
 			await ctx.waitForIdle();
-			if (!pi.getActiveTools().some(isSubagentTool)) {
+			const active = pi.getActiveTools();
+			if (!TOOL_NAMES.every((name) => active.includes(name))) {
 				setEnabled(true);
 				if (ctx.hasUI)
-					ctx.ui.notify("Subagent mode on. Use /subagents off to stop all workers and disable the tools.", "info");
+					ctx.ui.notify(
+						"Subagent tools on. Use /subagents off to stop all workers and disable the tools.",
+						"info",
+					);
 			}
 			if (command !== "on") pi.sendUserMessage(request);
 		},
@@ -54,7 +65,6 @@ export default function (pi: ExtensionAPI) {
 
 	pi.on("session_start", async (_event, ctx) => {
 		roster.attach(ctx);
-		setEnabled(false);
 	});
 
 	pi.on("session_shutdown", async () => {
