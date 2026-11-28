@@ -13,63 +13,76 @@ import { type TSchema, Type } from "typebox";
 import { TOOL_COPY, type ToolName } from "./copy";
 import type { Roster } from "./roster";
 import { clip, formatDuration, getResultPage, messageText, shortModelLabel, summarizeToolArgs } from "./text";
-import type { Worker } from "./worker";
+import type { Worker, WorkerStatus } from "./worker";
 
 const THINKING_LEVELS: ThinkingLevel[] = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
 
+// Plain single-value string enum so every provider accepts the discriminator without const rewriting.
+function actionLiteral<A extends string>(action: A) {
+	return Type.Unsafe<A>({ type: "string", enum: [action] });
+}
+
+const ManageRequestSchema = Type.Union([
+	Type.Object({ action: actionLiteral("list") }),
+	Type.Object({
+		action: actionLiteral("inspect"),
+		name: Type.String({ description: "Worker name" }),
+		tailLines: Type.Optional(Type.Integer({ minimum: 1, description: "Recent transcript lines, up to 50KB" })),
+		includeResult: Type.Optional(Type.Boolean({ description: "Include a page of the latest result" })),
+		runId: Type.Optional(Type.Integer({ minimum: 1, description: "Expected run id from the report" })),
+		resultOffset: Type.Optional(Type.Integer({ minimum: 0, description: "Character offset into the result" })),
+	}),
+	Type.Object({
+		action: actionLiteral("message"),
+		name: Type.String({ description: "Worker name" }),
+		message: Type.String({ description: "Instruction to send" }),
+		timeoutMs: Type.Optional(Type.Integer({ minimum: 1, description: "Deadline in ms when starting a task" })),
+	}),
+	Type.Object({
+		action: actionLiteral("wait"),
+		names: Type.Optional(Type.Array(Type.String(), { description: "Worker names; defaults to all running" })),
+		timeoutMs: Type.Optional(Type.Integer({ minimum: 1, description: "Stop waiting after this many ms" })),
+	}),
+	Type.Object({
+		action: actionLiteral("stop"),
+		name: Type.String({ description: "Worker name" }),
+	}),
+]);
+
+type ManageDetails =
+	| { action: "list" }
+	| { action: "inspect"; name: string; status: WorkerStatus; runId: number }
+	| { action: "message"; name: string; mode: "steer" | "start" | "handled" }
+	| { action: "wait"; waiting: string[] }
+	| { action: "stop"; name: string };
+
 function tool<P extends TSchema, D>(
 	name: ToolName,
-	definition: Omit<ToolDefinition<P, D>, "name" | "label" | "description" | "promptSnippet">,
+	definition: Omit<ToolDefinition<P, D>, "name" | "label" | "description" | "promptGuidelines">,
 ) {
-	return defineTool<P, D>({ ...definition, ...TOOL_COPY[name], name, defaultActive: false });
+	return defineTool<P, D>({ ...definition, ...TOOL_COPY[name], name });
 }
 
 export function subagentTools(roster: Roster) {
 	return [
 		tool("spawn_subagent", {
 			parameters: Type.Object({
-				name: Type.Optional(
-					Type.String({
-						description:
-							"Optional brief subagent name such as 'qa', 'frontend', or 'backend'. Defaults to 'worker'.",
-					}),
-				),
-				task: Type.Optional(
-					Type.String({
-						description:
-							"Optional task to start immediately. Omit or leave blank to create an idle worker without a model call.",
-					}),
-				),
-				model: Type.Optional(
-					Type.String({ description: "Fuzzy model name such as 'opus', 'gpt-4.1', or provider/id" }),
-				),
-				cwd: Type.Optional(
-					Type.String({
-						description:
-							"Working directory for the subagent, absolute or relative to your cwd. Defaults to your cwd.",
-					}),
-				),
+				name: Type.Optional(Type.String({ description: "Short worker name. Defaults to 'worker'." })),
+				task: Type.Optional(Type.String({ description: "Initial task. Omit to create an idle worker." })),
+				model: Type.Optional(Type.String({ description: "Fuzzy model query or provider/id." })),
+				cwd: Type.Optional(Type.String({ description: "Working directory. Defaults to yours." })),
 				tools: Type.Optional(
-					Type.Array(Type.String(), {
-						description:
-							"Tool names for the worker, for example read, grep, find, ls for read-only exploration. Each must be active in this session. Defaults to all of your active tools.",
-					}),
+					Type.Array(Type.String(), { description: "Subset of your active tools. Defaults to all of them." }),
 				),
 				// A plain string enum, which every provider accepts. pi-ai's StringEnum is untyped for TypeBox.
 				thinking: Type.Optional(
 					Type.Unsafe<ThinkingLevel>({
 						type: "string",
 						enum: THINKING_LEVELS,
-						description: "Reasoning level for the worker. Defaults to yours.",
+						description: "Thinking level. Defaults to yours.",
 					}),
 				),
-				timeoutMs: Type.Optional(
-					Type.Integer({
-						minimum: 1,
-						description:
-							"Deadline in milliseconds for the initial task. On expiry the run is aborted and reported as an error; the worker stays available. Defaults to no limit.",
-					}),
-				),
+				timeoutMs: Type.Optional(Type.Integer({ minimum: 1, description: "Deadline in ms for the initial task." })),
 			}),
 			async execute(_id, params, signal, _onUpdate: unknown, ctx) {
 				const worker = await roster.spawn(params, ctx, signal);
@@ -120,155 +133,128 @@ export function subagentTools(roster: Roster) {
 				}),
 		}),
 
-		tool("list_subagents", {
-			parameters: Type.Object({}),
-			async execute() {
-				const workers = roster.list();
-				const text = workers.length
-					? workers
-							.map(
-								(worker) =>
-									`${worker.name} [${worker.status} · ${shortModelLabel(worker.info.modelLabel)}] — ${clip(worker.task || "(idle)", 90)}`,
-							)
-							.join("\n")
-					: "No subagents.";
-				return { content: [{ type: "text", text }], details: undefined };
-			},
-			renderCall: (_args, theme) => new Text(theme.fg("toolTitle", theme.bold("list_subagents")), 0, 0),
-		}),
-
-		tool("inspect_subagent", {
+		tool("manage_subagents", {
 			parameters: Type.Object({
-				name: Type.String({ description: "Subagent name" }),
-				tailLines: Type.Optional(
-					Type.Integer({ minimum: 1, description: "Number of recent conversation lines to include, up to 50KB" }),
-				),
-				includeResult: Type.Optional(
-					Type.Boolean({ description: "Include a page of the latest run's result. Defaults to false." }),
-				),
-				runId: Type.Optional(
-					Type.Integer({
-						minimum: 1,
-						description:
-							"Expected run id when reading a result. Pass the report's runId to avoid reading output from a later assignment or another worker.",
-					}),
-				),
-				resultOffset: Type.Optional(
-					Type.Integer({
-						minimum: 0,
-						description:
-							"Character offset into the result, starting at 0. Use the next offset returned by the previous page.",
-					}),
-				),
+				request: ManageRequestSchema,
 			}),
-			async execute(_id, params) {
-				const worker = roster.find(params.name);
-				return {
-					content: [{ type: "text", text: inspectText(worker, params) }],
-					details: { name: worker.name, status: worker.status, runId: worker.runId },
-				};
+			async execute(
+				_id,
+				params,
+				signal,
+				onUpdate: AgentToolUpdateCallback<ManageDetails> | undefined,
+			): Promise<AgentToolResult<ManageDetails>> {
+				const { request } = params;
+				switch (request.action) {
+					case "list": {
+						const workers = roster.list();
+						const text = workers.length
+							? workers
+									.map(
+										(worker) =>
+											`${worker.name} [${worker.status} · ${shortModelLabel(worker.info.modelLabel)}] — ${clip(worker.task || "(idle)", 90)}`,
+									)
+									.join("\n")
+							: "No subagents.";
+						return { content: [{ type: "text", text }], details: { action: "list" } };
+					}
+					case "inspect": {
+						const worker = roster.find(request.name);
+						return {
+							content: [{ type: "text", text: inspectText(worker, request) }],
+							details: { action: "inspect", name: worker.name, status: worker.status, runId: worker.runId },
+						};
+					}
+					case "message": {
+						const { worker, mode } = await roster.message(request.name, request.message, request.timeoutMs);
+						const verb =
+							mode === "steer"
+								? "Steered"
+								: mode === "start"
+									? "Started"
+									: "An input handler in the worker consumed the message for";
+						return {
+							content: [{ type: "text", text: `${verb} ${worker.name}: ${request.message}` }],
+							details: { action: "message", name: worker.name, mode },
+						};
+					}
+					case "wait": {
+						const waitUpdate: AgentToolUpdateCallback<{ waiting: string[] }> | undefined = onUpdate
+							? (update) =>
+									onUpdate({
+										content: update.content,
+										details: { action: "wait", waiting: update.details.waiting },
+									})
+							: undefined;
+						const waiting = (await roster.waitFor(request.names, request.timeoutMs, signal, waitUpdate)).map(
+							(worker) => worker.name,
+						);
+						const text = waiting.length
+							? `Stopped waiting after ${formatDuration(request.timeoutMs ?? 0)}. Still running: ${waiting.join(", ")}.`
+							: "All awaited subagents have finished.";
+						return { content: [{ type: "text", text }], details: { action: "wait", waiting } };
+					}
+					case "stop": {
+						const worker = await roster.stop(request.name);
+						return {
+							content: [{ type: "text", text: `Stopped and removed ${worker.name}.` }],
+							details: { action: "stop", name: worker.name },
+						};
+					}
+				}
 			},
-			renderCall: (args, theme) =>
-				callLine(
-					theme,
-					"inspect_subagent",
-					args.name,
-					args.includeResult ? "result" : args.tailLines ? `last ${args.tailLines} lines` : undefined,
-				),
-		}),
-
-		tool("message_subagent", {
-			parameters: Type.Object({
-				name: Type.String({ description: "Subagent name" }),
-				message: Type.String({ description: "Instruction to send" }),
-				timeoutMs: Type.Optional(
-					Type.Integer({
-						minimum: 1,
-						description:
-							"Deadline in milliseconds for the task this message starts. Ignored when the message steers a running worker.",
-					}),
-				),
-			}),
-			async execute(_id, params) {
-				const { worker, mode } = await roster.message(params.name, params.message, params.timeoutMs);
-				const verb =
-					mode === "steer"
-						? "Steered"
-						: mode === "start"
-							? "Started"
-							: "An input handler in the worker consumed the message for";
-				return {
-					content: [{ type: "text", text: `${verb} ${worker.name}: ${params.message}` }],
-					details: { name: worker.name, mode },
-				};
+			renderCall: (args, theme) => {
+				const request = args.request;
+				switch (request?.action) {
+					case "list":
+						return callLine(theme, "manage_subagents", "list");
+					case "inspect":
+						return callLine(
+							theme,
+							"manage_subagents inspect",
+							request.name || "",
+							request.includeResult
+								? "result"
+								: request.tailLines
+									? `last ${request.tailLines} lines`
+									: undefined,
+						);
+					case "message":
+						return callLine(theme, "manage_subagents message", request.name || "", request.message);
+					case "wait":
+						return callLine(
+							theme,
+							"manage_subagents wait",
+							request.names?.join(", ") || "all running",
+							request.timeoutMs ? `timeout ${formatDuration(request.timeoutMs)}` : undefined,
+						);
+					case "stop":
+						return callLine(theme, "manage_subagents stop", request.name || "");
+					default:
+						return new Text(theme.fg("toolTitle", theme.bold("manage_subagents")), 0, 0);
+				}
 			},
-			renderCall: (args, theme) => callLine(theme, "message_subagent", args.name, args.message),
 			renderResult: (result, options, theme, context) =>
-				resultLine(result, options, theme, context, () => {
-					const { name, mode } = result.details;
-					return (
-						theme.fg(
-							"success",
-							mode === "steer" ? "↪ steered " : mode === "start" ? "▶ started " : "✓ handled by ",
-						) + theme.bold(name)
-					);
+				resultLine(result, options, theme, context, (text) => {
+					switch (result.details.action) {
+						case "message": {
+							const { name, mode } = result.details;
+							return (
+								theme.fg(
+									"success",
+									mode === "steer" ? "↪ steered " : mode === "start" ? "▶ started " : "✓ handled by ",
+								) + theme.bold(name)
+							);
+						}
+						case "wait":
+							return result.details.waiting.length
+								? theme.fg("warning", `… still running: ${result.details.waiting.join(", ")}`)
+								: theme.fg("success", "✓ all finished");
+						case "stop":
+							return theme.fg("muted", "■ removed ") + theme.bold(result.details.name);
+						default:
+							return previewLines(text, options.expanded, theme);
+					}
 				}),
-		}),
-
-		tool("await_subagents", {
-			parameters: Type.Object({
-				names: Type.Optional(
-					Type.Array(Type.String(), { description: "Subagents to wait for. Defaults to all running subagents." }),
-				),
-				timeoutMs: Type.Optional(
-					Type.Integer({
-						minimum: 1,
-						description: "Stop waiting after this many milliseconds. The workers keep running.",
-					}),
-				),
-			}),
-			async execute(_id, params, signal, onUpdate: AgentToolUpdateCallback<{ waiting: string[] }> | undefined) {
-				const waiting = (await roster.waitFor(params.names, params.timeoutMs, signal, onUpdate)).map(
-					(worker) => worker.name,
-				);
-				const text = waiting.length
-					? `Stopped waiting after ${formatDuration(params.timeoutMs ?? 0)}. Still running: ${waiting.join(", ")}.`
-					: "All awaited subagents have finished.";
-				return { content: [{ type: "text", text }], details: { waiting } };
-			},
-			renderCall: (args, theme) =>
-				callLine(
-					theme,
-					"await_subagents",
-					args.names?.join(", ") || "all running",
-					args.timeoutMs ? `timeout ${formatDuration(args.timeoutMs)}` : undefined,
-				),
-			renderResult: (result, options, theme, context) =>
-				resultLine(result, options, theme, context, () =>
-					result.details.waiting.length
-						? theme.fg("warning", `… still running: ${result.details.waiting.join(", ")}`)
-						: theme.fg("success", "✓ all finished"),
-				),
-		}),
-
-		tool("stop_subagent", {
-			parameters: Type.Object({ name: Type.String({ description: "Subagent name" }) }),
-			async execute(_id, params) {
-				const worker = await roster.stop(params.name);
-				return {
-					content: [{ type: "text", text: `Stopped and removed ${worker.name}.` }],
-					details: { name: worker.name },
-				};
-			},
-			renderCall: (args, theme) => callLine(theme, "stop_subagent", args.name),
-			renderResult: (result, options, theme, context) =>
-				resultLine(
-					result,
-					options,
-					theme,
-					context,
-					() => theme.fg("muted", "■ removed ") + theme.bold(result.details.name),
-				),
 		}),
 	];
 }
@@ -311,7 +297,9 @@ function inspectText(
 			page.content || "(no result)",
 		);
 		if (page.nextOffset !== undefined)
-			lines.push(`Continue with includeResult: true, runId: ${worker.runId}, resultOffset: ${page.nextOffset}.`);
+			lines.push(
+				`Continue with manage_subagents request: { action: "inspect", name: "${worker.name}", includeResult: true, runId: ${worker.runId}, resultOffset: ${page.nextOffset} }.`,
+			);
 	}
 	if (options.tailLines) {
 		const transcript = worker.session.sessionManager
@@ -342,9 +330,21 @@ function inspectText(
 	return lines.join("\n");
 }
 
+function previewLines(text: string, expanded: boolean, theme: Theme, maxLines = 5): string {
+	if (expanded) return text;
+	const lines = text.split("\n");
+	if (lines.length <= maxLines) return lines.map((line) => clip(line, 200)).join("\n");
+	const shown = lines
+		.slice(0, maxLines)
+		.map((line) => clip(line, 200))
+		.join("\n");
+	return `${shown}\n${theme.fg("muted", `… (${lines.length - maxLines} more lines)`)}`;
+}
+
 function callLine(theme: Theme, tool: string, subject: string, detail?: string): Text {
+	const target = subject ? ` ${theme.fg("accent", subject)}` : "";
 	const suffix = detail ? theme.fg("dim", " — ") + theme.fg("muted", clip(detail.replace(/\s+/g, " "), 60)) : "";
-	return new Text(`${theme.fg("toolTitle", theme.bold(tool))} ${theme.fg("accent", subject)}${suffix}`, 0, 0);
+	return new Text(`${theme.fg("toolTitle", theme.bold(tool))}${target}${suffix}`, 0, 0);
 }
 
 function resultLine(
@@ -352,10 +352,10 @@ function resultLine(
 	options: ToolRenderResultOptions,
 	theme: Theme,
 	context: { isError: boolean },
-	summary: () => string,
+	summary: (text: string) => string,
 ): Text {
 	const text = result.content.flatMap((part) => (part.type === "text" ? [part.text] : [])).join("\n");
 	if (context.isError) return new Text(theme.fg("error", text), 0, 0);
 	if (options.isPartial) return new Text(theme.fg("muted", text), 0, 0);
-	return new Text(summary(), 0, 0);
+	return new Text(summary(text), 0, 0);
 }

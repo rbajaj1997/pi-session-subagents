@@ -38,7 +38,10 @@ const VIEWPORT_BOTTOM = 3;
 export async function openInspector(ctx: ExtensionContext, workers: Worker[], name?: string): Promise<void> {
 	if (ctx.mode !== "tui") {
 		if (ctx.hasUI)
-			ctx.ui.notify("The subagent inspector needs the interactive TUI. Use inspect_subagent instead.", "warning");
+			ctx.ui.notify(
+				'The subagent inspector needs the interactive TUI. Use manage_subagents with action "inspect" instead.',
+				"warning",
+			);
 		return;
 	}
 	let worker = name?.trim() ? workers.find((candidate) => candidate.name === name.trim()) : undefined;

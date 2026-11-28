@@ -21,7 +21,6 @@ This is conversational reuse, not a background job service. Workers do not survi
 
 - Pi 1.5.2 is the SDK and TUI compatibility target. Older versions are not supported; other versions have not been validated.
 - Node.js 24 or newer.
-- Model credentials and configuration available to Pi.
 
 ## Install
 
@@ -47,10 +46,10 @@ Restart Pi or use `/reload` after changing enabled extensions. Keep only one cop
 
 ## Quick start
 
-Create two idle workers without assigning readiness-acknowledgment tasks:
+`spawn_subagent` and `manage_subagents` are active by default, alongside a bundled `subagents` skill (`skills/subagents/SKILL.md`) that holds detailed workflow guidance and examples. Ask Pi to delegate directly:
 
 ```text
-/subagents Create two idle workers named scout and reviewer using Haiku. Keep them ready without assigning tasks.
+Create two idle workers named scout and reviewer using Haiku. Keep them ready without assigning tasks.
 ```
 
 Then ask Pi to use an existing worker:
@@ -73,27 +72,23 @@ Workers can be limited and given deadlines:
 Spawn a read-only worker with only read, grep, find, and ls, low thinking, and a 5 minute timeout to map the database layer.
 ```
 
-`/subagents <request>` turns the worker tools on and sends the request. To turn them on without a request, use `/subagents on`. To stop and remove all workers and turn the tools off, use `/subagents off`. It stops workers right away, even while the parent waits in `await_subagents`, and turns the tools off once the parent's current run ends. The tools also turn off on reload or session switch.
+To stop and remove all workers and turn both tools off, use `/subagents off`. It stops workers right away, even while the parent waits in `manage_subagents` (`action: "wait"`), and turns the tools off once the parent's current run ends. Turning them off lasts until `/subagents on` or `/reload`, while the bundled `subagents` skill remains listed in Pi's skill list. Use `/subagents on` or `/subagents <request>` to turn both tools back on.
 
 ## Commands and tools
 
 | Command | Purpose |
 | --- | --- |
-| `/subagents on` | Turn the worker tools on. |
-| `/subagents off` | Stop and remove workers, then turn the tools off. |
-| `/subagents <request>` | Turn the worker tools on and send the request. |
+| `/subagents off` | Stop and remove workers, then disable both subagent tools. |
+| `/subagents on` | Re-enable both subagent tools. |
+| `/subagents <request>` | Ensure both subagent tools are enabled and send the request. |
 | `/subagents:inspect [name]` | Open a live, read-only conversation inspector. Interactive TUI only. |
 
 | Tool | Purpose |
 | --- | --- |
-| `spawn_subagent` | Create a worker. Omit `task`, or leave it blank, to keep it idle without a model call. |
-| `list_subagents` | List workers and their statuses. |
-| `inspect_subagent` | Read status, capabilities, the session file path, recent conversation lines, or paginated result text. |
-| `message_subagent` | Start an idle worker, continue a completed worker, or steer a running one. |
-| `await_subagents` | Wait for named workers, or all running ones. |
-| `stop_subagent` | Stop a worker, remove it, and wait until its session is closed. |
+| `spawn_subagent` | Create a worker. Pass `task` to start it immediately, or omit `task` to keep it idle without a model call. |
+| `manage_subagents` | Run `list`, `inspect`, `message`, `wait`, or `stop` via an action-specific `request` schema. |
 
-Only the parent uses these tools. Workers do not load this extension, so they cannot spawn other workers or message siblings.
+Only the parent uses these tools and the bundled `subagents` skill. Workers do not load this extension, so they cannot spawn other workers or message siblings.
 
 ## Worker options
 
@@ -109,13 +104,13 @@ Only the parent uses these tools. Workers do not load this extension, so they ca
 | `cwd` | parent's cwd | Working directory, absolute or relative to the parent's. It must exist. |
 | `timeoutMs` | no limit | Deadline for the initial task. |
 
-`message_subagent` also accepts `timeoutMs` for the task it starts. It is ignored when the message steers a running worker. A steering message belongs to the current task: if the worker finishes while the message is still being processed, the message starts another turn of that task, and the report waits for it. When a deadline expires, the run is aborted and reported as an error, steering messages it has not read yet are dropped, and the worker stays available for follow-ups.
+`manage_subagents` with `action: "message"` also accepts `timeoutMs` for the task it starts. It is ignored when the message steers a running worker. A steering message belongs to the current task: if the worker finishes while the message is still being processed, the message starts another turn of that task, and the report waits for it. When a deadline expires, the run is aborted and reported as an error, steering messages it has not read yet are dropped, and the worker stays available for follow-ups.
 
 If you press Escape while `spawn_subagent` is still creating a worker, the worker is discarded before its task starts. Once `spawn_subagent` returns, the worker runs on its own until it finishes or you stop it.
 
-`await_subagents` accepts `names` and `timeoutMs`. With a timeout it stops waiting when the time is up and lists the workers still running. Those workers keep running.
+`manage_subagents` with `action: "wait"` accepts `names` and `timeoutMs`. With a timeout it stops waiting when the time is up and lists the workers still running. Those workers keep running.
 
-Waiting is rarely needed, because completion reports arrive on their own. While `await_subagents` runs, the parent's turn stays open and messages you send are held until it returns. The tool guidelines tell the model to end its turn while workers run, and to wait only when it needs the results together or you ask it to.
+Waiting is rarely needed, because completion reports arrive on their own. While `wait` runs, the parent's turn stays open and messages you send are held until it returns. The tool guidelines tell the model to wait only when it needs results now or you ask it to.
 
 ## Results and reports
 
@@ -125,13 +120,13 @@ In the TUI, Escape clears the parent's queued messages, including reports it has
 
 The model-visible report contains the first 12,000 UTF-16 code units of the result, keeping line breaks and surrogate pairs intact at page boundaries. The full result stays in the expandable report card, which renders it as Markdown, and in the worker's session file.
 
-For longer results, call `inspect_subagent` with `includeResult: true`, the report's `runId`, and the continuation `resultOffset`. Starting another assignment clears the latest result, but earlier output stays in the conversation. Run ids are unique within the parent session, across all workers, so a `runId` that is not the worker's latest returns an error rather than a later assignment's output, even when a new worker reuses a removed worker's name.
+For longer results, call `manage_subagents` with `action: "inspect"`, `includeResult: true`, the report's `runId`, and the continuation `resultOffset`. Starting another assignment clears the latest result, but earlier output stays in the conversation. Run ids are unique within the parent session, across all workers, so a `runId` that is not the worker's latest returns an error rather than a later assignment's output, even when a new worker reuses a removed worker's name.
 
-`inspect_subagent` with `tailLines` returns the last lines of the conversation as plain text, up to 50KB.
+`manage_subagents` with `action: "inspect"` and `tailLines` returns the last lines of the conversation as plain text, up to 50KB.
 
 ## Inspection
 
-The main widget and the inspector need the interactive TUI. In RPC mode, use `list_subagents` and `inspect_subagent`. The main widget shows worker status and activity. In fullscreen mode, Pi's default, click a worker in the widget to open its inspector. In regular mode the terminal handles the mouse, so use `/subagents:inspect [name]`. The inspector renders the worker's full session branch, including messages before compaction, with Pi's native assistant, user, custom-message, tool, and summary components. Tool cards use registered renderers, including edit diffs. Inline tool images are off in the inspector.
+The main widget and the inspector need the interactive TUI. In RPC mode, use `manage_subagents` with `action: "list"` and `action: "inspect"`. The main widget shows worker status and activity. In fullscreen mode, Pi's default, click a worker in the widget to open its inspector. In regular mode the terminal handles the mouse, so use `/subagents:inspect [name]`. The inspector renders the worker's full session branch, including messages before compaction, with Pi's native assistant, user, custom-message, tool, and summary components. Tool cards use registered renderers, including edit diffs. Inline tool images are off in the inspector.
 
 The header shows elapsed time for the current or most recent assignment in whole minutes (`<1m` for the first minute). The cost at the end, for example `~$0.123 total`, is Pi’s estimate across all assignments in that worker session, not a billing total.
 
@@ -147,7 +142,7 @@ The header shows elapsed time for the current or most recent assignment in whole
 
 Each worker that runs a task writes its conversation to a session file under `~/.pi/agent/subagent-sessions/`, outside Pi's normal session list, so `pi -r` is not affected. Pi writes the file once the conversation starts, so a worker that stays idle leaves no file. All of a worker's tasks go into the same file, and the file records the parent session's path.
 
-The completion report card shows `Session: pi --session <path>`, and the model-visible report and `inspect_subagent` include the path. After a worker is removed, or after Pi restarts, open its file with:
+The completion report card shows `Session: pi --session <path>`, and the model-visible report and `manage_subagents` (`action: "inspect"`) include the path. After a worker is removed, or after Pi restarts, open its file with:
 
 ```sh
 pi --session <path>
@@ -165,7 +160,7 @@ A worker in the parent's working directory uses the parent's project trust decis
 
 Spawn results and inspection report the worker's enabled tools, callable tools, missing requested tools, and extension diagnostics. When a worker's tools include `codemode` or `tool_search`, the worker also loads Pi's codemode, tool search, and MCP extensions, so each such worker opens its own MCP connections. Worker extensions receive `session_shutdown` when the worker is removed.
 
-The parent's system prompt does not change as workers start and finish, so the prompt cache stays valid. The model learns about workers from the tool guidelines and `list_subagents`.
+The parent's system prompt does not change as workers start and finish, so the prompt cache stays valid. The model learns about workers from the tool guidelines, the `subagents` skill, and `manage_subagents` (`action: "list"`).
 
 Idle workers make no model calls but still use memory. Follow-ups include existing conversation context and are billed normally. There is no package-level concurrency cap. A host that exits disposes its workers; do not assume jobs outlive the parent process.
 
@@ -191,10 +186,12 @@ The package ships TypeScript source through `pi.extensions`. Pi loads it directl
 `npm test` uses Node's built-in test runner with tsx to run the TypeScript tests. The tests use normal imports, and `tsc --noEmit` checks both `src/` and `tests/`. Tests exercise commands, the roster, worker lifecycle and steering, deadlines, report delivery, model selection, result pagination, transcript inspection, the widget, the inspector, and session cleanup. They use a controlled Pi session substitute and temporary directories, without model calls or credentials. Live provider discovery, trust configuration, and interactive TUI behavior still need checks in Pi.
 
 ```text
+skills/
+  subagents/SKILL.md        Bundled workflow guidance and examples for the parent model
 src/
-  index.ts                  Wiring: tools, commands, session events
-  copy.ts                   Every sentence the model reads; tool names come from here
-  tools.ts                  The six tool definitions and the text they return
+  index.ts                  Wiring: tools, commands, skill discovery, session events
+  copy.ts                   Upfront tool copy, rules, and report hints; tool names come from here
+  tools.ts                  spawn_subagent and manage_subagents definitions and output formatting
   roster.ts                 The session's workers: naming, spawning, messaging, waiting, stopping
   worker.ts                 One worker and its run; stats and status are derived from its session
   worker-session.ts         Builds and shuts down a worker's Pi session

@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
 import { realpathSync } from "node:fs";
 import { type TestContext, test } from "node:test";
-import type { ExtensionAPI, ExtensionContext, ExtensionToolContext } from "@earendil-works/pi-coding-agent";
+import { validateToolArguments } from "@earendil-works/pi-ai";
+import type { ExtensionAPI, ExtensionContext, ExtensionToolContext, Theme } from "@earendil-works/pi-coding-agent";
+import type { Component } from "@earendil-works/pi-tui";
 import { Roster } from "../src/roster";
 import { subagentTools } from "../src/tools";
 import { ControlledSession } from "./helpers/session";
@@ -23,14 +25,14 @@ async function setup(t: TestContext) {
 	roster.attach(ctx);
 	const worker = await roster.spawn({ name: "scout" }, ctx);
 	const tools = subagentTools(roster);
-	const inspectTool = tools.find((tool) => tool.name === "inspect_subagent");
-	assert.ok(inspectTool);
+	const manageTool = tools.find((tool) => tool.name === "manage_subagents");
+	assert.ok(manageTool);
 	const inspect = async (
 		options: { tailLines?: number; includeResult?: boolean; runId?: number; resultOffset?: number } = {},
 	) => {
-		const result = await inspectTool.execute(
+		const result = await manageTool.execute(
 			"inspection",
-			{ name: "scout", ...options },
+			{ request: { action: "inspect", name: "scout", ...options } },
 			undefined,
 			undefined,
 			ctx as ExtensionToolContext,
@@ -47,7 +49,7 @@ async function setup(t: TestContext) {
 		request.finish();
 		await worker.settled();
 	};
-	return { worker, session, inspect, finish };
+	return { worker, session, manageTool, inspect, finish, ctx };
 }
 
 test("inspection exposes actual capabilities and session location without including output by default", async (t) => {
@@ -55,6 +57,7 @@ test("inspection exposes actual capabilities and session location without includ
 	await finish("Private result text");
 	const { text, details } = await inspect();
 	assert.deepEqual(details, {
+		action: "inspect",
 		name: "scout",
 		status: "done",
 		runId: worker.runId,
@@ -82,7 +85,11 @@ test("result pages preserve Unicode and line breaks and can reconstruct the whol
 	await finish(prefix + suffix);
 	const first = await inspect({ includeResult: true, runId: worker.runId });
 	assert.ok(first.text.includes(`Result characters 0 to 11999 of 12020:\n${prefix}`));
-	assert.ok(first.text.endsWith(`Continue with includeResult: true, runId: ${worker.runId}, resultOffset: 11999.`));
+	assert.ok(
+		first.text.endsWith(
+			`Continue with manage_subagents request: { action: "inspect", name: "scout", includeResult: true, runId: ${worker.runId}, resultOffset: 11999 }.`,
+		),
+	);
 	const second = await inspect({
 		includeResult: true,
 		runId: worker.runId,
@@ -163,4 +170,106 @@ test("transcript tails include user text and tool work but exclude thinking", as
 	const tail = await inspect({ tailLines: 2 });
 	assert.match(tail.text, /\[assistant\] First line\nFinal line$/);
 	assert.doesNotMatch(tail.text, /\[user\]|\[tool\]/);
+});
+
+test("manage_subagents schema validates per-action required fields", async (t) => {
+	const { manageTool } = await setup(t);
+	const validate = (args: Parameters<typeof validateToolArguments>[1]["arguments"]) =>
+		validateToolArguments(
+			{ name: manageTool.name, description: manageTool.description, parameters: manageTool.parameters },
+			{ type: "toolCall", id: "1", name: manageTool.name, arguments: args },
+		);
+
+	assert.deepEqual(validate({ request: { action: "list" } }), { request: { action: "list" } });
+	assert.deepEqual(validate({ request: { action: "inspect", name: "scout", includeResult: true } }), {
+		request: { action: "inspect", name: "scout", includeResult: true },
+	});
+	assert.deepEqual(validate({ request: { action: "message", name: "scout", message: "Continue" } }), {
+		request: { action: "message", name: "scout", message: "Continue" },
+	});
+	assert.deepEqual(validate({ request: { action: "wait", timeoutMs: 5000 } }), {
+		request: { action: "wait", timeoutMs: 5000 },
+	});
+	assert.deepEqual(validate({ request: { action: "stop", name: "scout" } }), {
+		request: { action: "stop", name: "scout" },
+	});
+
+	assert.throws(() => validate({ request: { action: "message", name: "scout" } }), /Validation failed/);
+	assert.throws(() => validate({ request: { action: "message", message: "Hi" } }), /Validation failed/);
+	assert.throws(() => validate({ request: { action: "inspect" } }), /Validation failed/);
+	assert.throws(() => validate({ request: { action: "stop" } }), /Validation failed/);
+	assert.throws(() => validate({ request: { action: "unknown" } }), /Validation failed/);
+});
+
+test("manage_subagents executes list, message, wait (with progress updates), and stop", async (t) => {
+	const { session, manageTool, ctx } = await setup(t);
+	const run = async (
+		request: Record<string, unknown>,
+		onUpdate?: (update: { content: { type: string; text?: string }[]; details: unknown }) => void,
+	) => {
+		const result = await manageTool.execute(
+			"manage",
+			{ request } as Parameters<typeof manageTool.execute>[1],
+			undefined,
+			onUpdate as Parameters<typeof manageTool.execute>[3],
+			ctx as ExtensionToolContext,
+		);
+		const content = result.content[0];
+		assert.equal(content.type, "text");
+		return { text: content.text, details: result.details };
+	};
+
+	const listed = await run({ action: "list" });
+	assert.match(listed.text, /scout \[idle/);
+	assert.deepEqual(listed.details, { action: "list" });
+
+	const started = await run({ action: "message", name: "scout", message: "Check tests" });
+	assert.match(started.text, /Started scout: Check tests/);
+	assert.deepEqual(started.details, { action: "message", name: "scout", mode: "start" });
+
+	const updates: unknown[] = [];
+	const waiting = run({ action: "wait", names: ["scout"] }, (update) => updates.push(update.details));
+	session.assistant("Done");
+	session.requests.at(-1)?.finish();
+	const waited = await waiting;
+	assert.deepEqual(waited.details, { action: "wait", waiting: [] });
+	assert.deepEqual(updates, [{ action: "wait", waiting: ["scout"] }]);
+
+	const stopped = await run({ action: "stop", name: "scout" });
+	assert.equal(stopped.text, "Stopped and removed scout.");
+	assert.deepEqual(stopped.details, { action: "stop", name: "scout" });
+});
+
+test("manage_subagents renderCall handles streaming partial args and renderResult collapses inspect output", async (t) => {
+	const { manageTool, inspect, finish } = await setup(t);
+	const theme = { fg: (_color: unknown, text: string) => text, bold: (text: string) => text } as Theme;
+	const renderCall = manageTool.renderCall;
+	const renderResult = manageTool.renderResult;
+	assert.ok(renderCall);
+	assert.ok(renderResult);
+
+	for (const partial of [{}, { request: {} }, { request: { action: "insp" } }]) {
+		const component: Component = renderCall(partial as never, theme, {} as never);
+		assert.equal(component.render(80).join("\n").trim(), "manage_subagents");
+	}
+
+	const partialInspect = renderCall({ request: { action: "inspect" } } as never, theme, {} as never);
+	assert.doesNotMatch(partialInspect.render(80).join("\n"), /undefined/);
+
+	await finish("Result text");
+	const inspected = await inspect();
+	const toolResult = { content: [{ type: "text" as const, text: inspected.text }], details: inspected.details };
+	const collapsed = renderResult(toolResult as never, { expanded: false, isPartial: false }, theme, {
+		isError: false,
+	} as never)
+		.render(120)
+		.join("\n");
+	const expanded = renderResult(toolResult as never, { expanded: true, isPartial: false }, theme, {
+		isError: false,
+	} as never)
+		.render(120)
+		.join("\n");
+	assert.match(collapsed, /more lines/);
+	assert.doesNotMatch(expanded, /more lines/);
+	assert.match(expanded, /Session file:/);
 });

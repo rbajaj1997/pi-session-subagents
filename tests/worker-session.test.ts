@@ -70,8 +70,8 @@ test("workers load every discovered extension except ones that provide subagent 
 	const discovered = {
 		extensions: [
 			extension("formatter", ["format"]),
-			extension("this-package", ["spawn_subagent", "list_subagents"]),
-			extension("another-copy", ["stop_subagent"]),
+			extension("this-package", ["spawn_subagent", "manage_subagents"]),
+			extension("another-copy", ["manage_subagents"]),
 			extension("no-tools", []),
 		],
 		errors: [{ path: "broken", error: "Syntax error" }],
