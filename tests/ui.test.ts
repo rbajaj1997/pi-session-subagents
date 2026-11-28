@@ -20,10 +20,10 @@ const theme = { fg: (_color: unknown, text: string) => text, bold: (text: string
 type WidgetComponent = Component & { handleMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined };
 type WidgetFactory = (tui: TUI, theme: Theme) => WidgetComponent;
 
-function worker(t: TestContext, name: string, task?: string) {
+function worker(t: TestContext, name: string, task?: string, session = new ControlledSession()) {
 	const created = new Worker(
 		name,
-		new ControlledSession().asAgentSession(),
+		session.asAgentSession(),
 		{ modelLabel: "example/small", cwd: "/workspace", requestedTools: [], warnings: [] },
 		() => {},
 	);
@@ -116,6 +116,7 @@ function inspectorContext({ mode = "tui", choice }: { mode?: ExtensionContext["m
 	const overlays: {
 		options: Parameters<ExtensionUIContext["custom"]>[1];
 		frame: string[];
+		render(): string[];
 		close(): void;
 		closed(): boolean;
 	}[] = [];
@@ -146,6 +147,7 @@ function inspectorContext({ mode = "tui", choice }: { mode?: ExtensionContext["m
 				overlays.push({
 					options,
 					frame: viewer.render(80),
+					render: () => viewer.render(80),
 					close: () => {
 						assert.ok(viewer.handleInput);
 						viewer.handleInput("\x1b");
@@ -168,6 +170,33 @@ test("the inspector opens a framed overlay for the named worker and closes on Es
 	assert.match(overlays[0].frame[2], /Map the repository/);
 	overlays[0].close();
 	assert.equal(overlays[0].closed(), true);
+});
+
+test("the inspector shows whole minutes and accumulates cost across assignments", async (t) => {
+	t.mock.timers.enable({ apis: ["Date"], now: 1_000 });
+	const { ctx, overlays } = inspectorContext();
+	const session = new ControlledSession();
+	const scout = worker(t, "scout", "First assignment", session);
+	await openInspector(ctx, [scout], "scout");
+	const header = () => overlays[0].render()[1];
+
+	t.mock.timers.tick(59_999);
+	assert.match(header(), /<1m · ~\$0\.000 total/);
+	assert.doesNotMatch(header(), /⟳/);
+	t.mock.timers.tick(1);
+	session.recordedUsageCosts.push(0.123);
+	assert.match(header(), / · 1m · ~\$0\.123 total/);
+
+	t.mock.timers.tick(14_000);
+	session.requests[0].finish();
+	await scout.settled();
+	t.mock.timers.tick(60_000);
+	assert.match(header(), / · 1m · ~\$0\.123 total/);
+
+	scout.start("Follow-up assignment");
+	assert.match(header(), /<1m · ~\$0\.123 total/);
+	session.recordedUsageCosts.push(0.02);
+	assert.match(header(), /<1m · ~\$0\.143 total/);
 });
 
 test("without a name the inspector asks which worker to open", async (t) => {
