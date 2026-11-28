@@ -21,6 +21,7 @@ interface ControlledRequest {
 export class ControlledSession {
 	branch: Pick<SessionMessageEntry, "type" | "id" | "message">[] = [];
 	requests: ControlledRequest[] = [];
+	recordedUsageCosts: number[] = [];
 	pendingMessageCount = 0;
 	thinkingLevel: ThinkingLevel = "low";
 	running = false;
@@ -50,6 +51,7 @@ export class ControlledSession {
 	sessionManager = {
 		getLeafId: () => this.branch.at(-1)?.id ?? null,
 		getBranch: () => this.branch,
+		getEntryCount: () => this.branch.length + this.recordedUsageCosts.length,
 		getSessionFile: () => "/sessions/scout.jsonl",
 	};
 
@@ -63,6 +65,10 @@ export class ControlledSession {
 
 	subscribe() {
 		return () => {};
+	}
+
+	getSessionStats() {
+		return { cost: this.recordedUsageCosts.reduce((total, cost) => total + cost, 0) };
 	}
 
 	getActiveToolNames() {

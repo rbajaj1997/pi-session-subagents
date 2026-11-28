@@ -25,7 +25,7 @@ import {
 	type TuiMouseEventResult,
 	truncateToWidth,
 } from "@earendil-works/pi-tui";
-import { clip, formatDuration, formatTokens, shortModelLabel } from "../text";
+import { clip, formatTokens, shortModelLabel } from "../text";
 import type { Worker } from "../worker";
 import { dismissOnOutsideClick } from "./outside-click";
 
@@ -79,6 +79,7 @@ class ConversationViewer implements Component {
 	private readonly tools = new Map<string, ToolView>();
 	private readonly unsubscribe: () => void;
 	private leafId: string | null | undefined;
+	private sessionCost: { entryCount: number; total: number } | undefined;
 	private streaming: AssistantMessageComponent | undefined;
 	private scrollOffset = 0;
 	private autoScroll = true;
@@ -226,13 +227,20 @@ class ConversationViewer implements Component {
 		const maxScroll = Math.max(0, this.contentHeight - this.viewportHeight);
 		this.scrollOffset = this.autoScroll ? maxScroll : Math.min(this.scrollOffset, maxScroll);
 		const run = this.worker.stats();
+		const minutes = Math.floor(run.durationMs / 60_000);
+		const session = this.worker.session;
+		const entryCount = session.sessionManager.getEntryCount();
+		// Pi totals cost across all entries, even those outside the current branch.
+		if (this.sessionCost?.entryCount !== entryCount) {
+			this.sessionCost = { entryCount, total: session.getSessionStats().cost };
+		}
 		const stats = [
 			shortModelLabel(this.worker.info.modelLabel),
 			this.worker.status,
-			`⟳${run.turns}`,
 			`${run.toolUses} tools`,
 			formatTokens(run.tokens),
-			formatDuration(run.durationMs),
+			minutes > 0 ? `${minutes}m` : "<1m",
+			`~$${this.sessionCost.total.toFixed(3)} total`,
 		].join(" · ");
 		const border = (text: string) => this.theme.fg("borderAccent", text);
 		const rule = (left: string, right: string) => border(`${left}${"─".repeat(width - 2)}${right}`);

@@ -133,6 +133,8 @@ For longer results, call `inspect_subagent` with `includeResult: true`, the repo
 
 The main widget and the inspector need the interactive TUI. In RPC mode, use `list_subagents` and `inspect_subagent`. The main widget shows worker status and activity. In fullscreen mode, Pi's default, click a worker in the widget to open its inspector. In regular mode the terminal handles the mouse, so use `/subagents:inspect [name]`. The inspector renders the worker's full session branch, including messages before compaction, with Pi's native assistant, user, custom-message, tool, and summary components. Tool cards use registered renderers, including edit diffs. Inline tool images are off in the inspector.
 
+The header shows elapsed time for the current or most recent assignment in whole minutes (`<1m` for the first minute). The cost at the end, for example `~$0.123 total`, is Pi’s estimate across all assignments in that worker session, not a billing total.
+
 - Arrows or `j`/`k` scroll. PageUp/PageDown page. Home/End jump.
 - Scrolling up pauses following. End resumes it.
 - Mouse-wheel scrolling and native click controls work in fullscreen mode.
