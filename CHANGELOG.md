@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.0](https://github.com/rbajaj1997/pi-session-subagents/compare/v0.2.0...v0.3.0) (2026-11-28)
+
+
+### Features
+
+* show cumulative cost in the subagent inspector ([#6](https://github.com/rbajaj1997/pi-session-subagents/issues/6)) ([40f46ab](https://github.com/rbajaj1997/pi-session-subagents/commit/40f46abfb96218cd51caf50d53f2064a19b08c78))
+
 ## [0.2.0](https://github.com/rbajaj1997/pi-session-subagents/compare/v0.1.1...v0.2.0) (2026-11-16)
 
 
