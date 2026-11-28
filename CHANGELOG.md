@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.4.0](https://github.com/rbajaj1997/pi-session-subagents/compare/v0.3.0...v0.4.0) (2026-11-28)
+
+
+### ⚠ BREAKING CHANGES
+
+* Replaced list_subagents, inspect_subagent, message_subagent, await_subagents, and stop_subagent with manage_subagents. Both spawn_subagent and manage_subagents are now active by default.
+
+### Features
+
+* expose spawn_subagent and manage_subagents by default with bundled skill ([6a2432b](https://github.com/rbajaj1997/pi-session-subagents/commit/6a2432bf0599dee4b6649d7a77ede978dfae3f45))
+
 ## [0.3.0](https://github.com/rbajaj1997/pi-session-subagents/compare/v0.2.0...v0.3.0) (2026-11-28)
 
 
