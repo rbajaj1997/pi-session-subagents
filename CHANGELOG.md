@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.5.0](https://github.com/rbajaj1997/pi-session-subagents/compare/v0.4.0...v0.5.0) (2026-12-05)
+
+
+### Features
+
+* report running subagents via OSC 7501 program status and progress ([#10](https://github.com/rbajaj1997/pi-session-subagents/issues/10)) ([2fa8908](https://github.com/rbajaj1997/pi-session-subagents/commit/2fa8908583cd360bce577e3fde5314458662afad))
+
 ## [0.4.0](https://github.com/rbajaj1997/pi-session-subagents/compare/v0.3.0...v0.4.0) (2026-11-28)
 
 
