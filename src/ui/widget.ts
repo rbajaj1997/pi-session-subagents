@@ -18,6 +18,8 @@ export class SubagentWidget {
 	constructor(
 		private readonly getWorkers: () => Worker[],
 		private readonly onSelect: (name: string) => void,
+		private readonly onTui?: (tui: TUI) => void,
+		private readonly onTick?: () => void,
 	) {}
 
 	attach(ctx: ExtensionContext): void {
@@ -33,6 +35,7 @@ export class SubagentWidget {
 		if (workers.some((worker) => worker.status === "running")) {
 			this.interval ??= setInterval(() => {
 				this.frame++;
+				this.onTick?.();
 				this.tui?.requestRender();
 			}, 90);
 		} else {
@@ -45,6 +48,7 @@ export class SubagentWidget {
 		} else if (!this.registered) {
 			ctx.ui.setWidget(WIDGET_KEY, (tui, theme) => {
 				this.tui = tui;
+				this.onTui?.(tui);
 				return {
 					render: (width: number) => this.render(width, theme),
 					handleMouse: (event: TuiMouseEvent) => this.handleMouse(event),

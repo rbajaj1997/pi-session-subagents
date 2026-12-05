@@ -126,7 +126,7 @@ For longer results, call `manage_subagents` with `action: "inspect"`, `includeRe
 
 ## Inspection
 
-The main widget and the inspector need the interactive TUI. In RPC mode, use `manage_subagents` with `action: "list"` and `action: "inspect"`. The main widget shows worker status and activity. In fullscreen mode, Pi's default, click a worker in the widget to open its inspector. In regular mode the terminal handles the mouse, so use `/subagents:inspect [name]`. The inspector renders the worker's full session branch, including messages before compaction, with Pi's native assistant, user, custom-message, tool, and summary components. Tool cards use registered renderers, including edit diffs. Inline tool images are off in the inspector.
+The main widget and the inspector need the interactive TUI. In RPC mode, use `manage_subagents` with `action: "list"` and `action: "inspect"`. The main widget shows worker status and activity. In fullscreen mode, Pi's default, click a worker in the widget to open its inspector. In regular mode the terminal handles the mouse, so use `/subagents:inspect [name]`. While any worker runs in the TUI, the extension reports up to 60 running workers as OSC 7501 child records (`subagents/<name>`, hashing names longer than 32 bytes or with invalid characters to deterministic collision-free IDs) and keeps Pi's root program status (and OSC 9;4 terminal progress, when enabled) in `working` even after the parent returns to the prompt, while still letting blocking dialogs take precedence. This targets terminals and dashboards that consume OSC 7501 or OSC 9;4 (such as Herdr.app / `herdr-core`, Rex, and Ghostty), not legacy screen-scraping detectors or separate `agent_settled` hooks such as `herdr` 0.9.5. The inspector renders the worker's full session branch, including messages before compaction, with Pi's native assistant, user, custom-message, tool, and summary components. Tool cards use registered renderers, including edit diffs. Inline tool images are off in the inspector.
 
 The header shows elapsed time for the current or most recent assignment in whole minutes (`<1m` for the first minute). The cost at the end, for example `~$0.123 total`, is Pi’s estimate across all assignments in that worker session, not a billing total.
 
@@ -200,7 +200,9 @@ src/
   text.ts                   Plain-text helpers for model-facing strings
   ui/
     widget.ts               Worker list above the editor
+    program-status.ts       OSC 7501 child records and root working/progress coordination
     conversation-viewer.ts  Framed read-only inspector using Pi's own components
+    outside-click.ts        Fullscreen outside-click dismissal for the inspector
 tests/                      TypeScript behavior tests, run with node --test through tsx
 ```
 

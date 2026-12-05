@@ -96,17 +96,29 @@ export class Worker {
 
 	activity(): string {
 		if (this.status !== "running") return this.error || lastLine(this.stats().outcome);
-		const state = this.session.state;
-		const calls =
-			lastAssistant(state.messages)?.content.flatMap((part) =>
-				part.type === "toolCall" && state.pendingToolCalls.has(part.id)
-					? [`${part.name} ${summarizeToolArgs(part.arguments)}`.trim()]
-					: [],
-			) ?? [];
+		const calls = this.pendingToolCalls().map((part) => `${part.name} ${summarizeToolArgs(part.arguments)}`.trim());
 		if (calls.length) return calls.join(", ");
+		const state = this.session.state;
 		const streaming =
 			state.streamingMessage?.role === "assistant" ? lastLine(messageText(state.streamingMessage)) : "";
 		return streaming || "thinking…";
+	}
+
+	activeToolNames(): string[] {
+		if (this.status !== "running") return [];
+		const known = new Set([...this.session.getActiveToolNames(), ...this.session.getCallableToolNames()]);
+		return this.pendingToolCalls()
+			.map((part) => part.name)
+			.filter((name) => known.has(name));
+	}
+
+	private pendingToolCalls(): { name: string; arguments: unknown }[] {
+		const state = this.session.state;
+		return (
+			lastAssistant(state.messages)?.content.flatMap((part) =>
+				part.type === "toolCall" && state.pendingToolCalls.has(part.id) ? [part] : [],
+			) ?? []
+		);
 	}
 
 	capabilities(): { enabledTools: string[]; callableTools: string[]; missingTools: string[]; warnings: string[] } {
