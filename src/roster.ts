@@ -5,6 +5,7 @@ import { isSubagentTool } from "./copy";
 import { buildReport, ReportOutbox } from "./report";
 import { normalizeName, slugify } from "./text";
 import { openInspector } from "./ui/conversation-viewer";
+import { SubagentProgramStatus } from "./ui/program-status";
 import { SubagentWidget } from "./ui/widget";
 import { Worker } from "./worker";
 import { closeWorkerSession, createWorkerSession, resolveWorkerCwd } from "./worker-session";
@@ -29,6 +30,7 @@ export class Roster {
 	constructor(
 		private readonly pi: ExtensionAPI,
 		private readonly createSession = createWorkerSession,
+		private readonly programStatus = new SubagentProgramStatus(),
 	) {
 		this.reports = new ReportOutbox(pi);
 		this.widget = new SubagentWidget(
@@ -43,12 +45,21 @@ export class Roster {
 					),
 				);
 			},
+			(tui) => {
+				this.programStatus.attachTerminal(tui.terminal);
+				this.programStatus.sync(this.list());
+			},
+			() => {
+				if (!this.disposed) this.programStatus.sync(this.list());
+			},
 		);
 	}
 
 	attach(ctx: ExtensionContext): void {
 		this.ctx = ctx;
+		this.programStatus.attach(ctx);
 		this.widget.attach(ctx);
+		this.programStatus.sync(this.list());
 	}
 
 	list(): Worker[] {
@@ -121,6 +132,7 @@ export class Roster {
 	}
 
 	async stopAll(): Promise<void> {
+		this.programStatus.cancelHandoff();
 		await Promise.all(this.list().map((worker) => this.remove(worker)));
 	}
 
@@ -158,6 +170,7 @@ export class Roster {
 		this.disposed = true;
 		this.reports.clear();
 		this.widget.dispose();
+		this.programStatus.dispose();
 		await Promise.allSettled(this.list().map((worker) => this.remove(worker)));
 	}
 
@@ -169,12 +182,16 @@ export class Roster {
 	}
 
 	private runEnded(worker: Worker): void {
+		const hasOtherRunning = this.list().some((other) => other !== worker && other.status === "running");
+		if (!hasOtherRunning) this.programStatus.beginReportHandoff();
 		this.changed();
 		this.reports.deliver(buildReport(worker), this.ctx);
 	}
 
 	private changed(): void {
-		if (!this.disposed) this.widget.refresh();
+		if (this.disposed) return;
+		this.widget.refresh();
+		this.programStatus.sync(this.list());
 	}
 
 	private uniqueName(preferred: string | undefined): string {
