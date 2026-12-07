@@ -1,77 +1,47 @@
-import type { AssistantMessage } from "@earendil-works/pi-ai";
+import type { AssistantMessage, UserMessage } from "@earendil-works/pi-ai";
 
 export const RESULT_PAGE_CHARS = 12_000;
 
-export function normalizeName(input: string): string {
-	return input.toLowerCase().replace(/[^a-z0-9]+/g, "");
-}
+type Content = AssistantMessage["content"] | UserMessage["content"];
 
-export function slugify(input: string): string {
-	return (
-		input
-			.toLowerCase()
-			.replace(/[^a-z0-9]+/g, "-")
-			.replace(/^-+|-+$/g, "") || "worker"
-	);
-}
+export const clip = (text: string, max = 140): string => (text.length > max ? `${text.slice(0, max - 3)}...` : text);
+export const oneLine = (text: string): string => text.replace(/\s+/g, " ").trim();
+export const shortModel = (label: string): string => label.split("/").at(-1) ?? label;
+export const formatDuration = (ms: number): string => `${(Math.max(0, ms) / 1000).toFixed(1)}s`;
+export const errorText = (error: unknown): string => (error instanceof Error ? error.message : String(error));
 
-export function clip(text: string, max = 140): string {
-	return text.length > max ? `${text.slice(0, max - 3)}...` : text;
-}
-
-export function lastLine(text: string): string {
-	return (
-		text
-			.split("\n")
-			.map((line) => line.trim())
-			.filter(Boolean)
-			.at(-1) ?? ""
-	);
-}
-
-export function shortModelLabel(label: string): string {
-	return label.split("/")[1] ?? label;
-}
-
-export function formatDuration(ms: number): string {
-	return `${(Math.max(0, ms) / 1000).toFixed(1)}s`;
-}
-
-export function formatTokens(count: number): string {
-	if (count >= 1_000_000) return `${(count / 1_000_000).toFixed(1)}M tok`;
-	if (count >= 1_000) return `${(count / 1_000).toFixed(1)}k tok`;
-	return `${count} tok`;
-}
-
-export function messageText(message: Pick<AssistantMessage, "content"> | undefined): string {
-	return (message?.content ?? [])
+export function textOf(content: Content | undefined): string {
+	if (typeof content === "string") return content.trim();
+	return (content ?? [])
 		.flatMap((part) => (part.type === "text" ? [part.text] : []))
 		.join("\n")
 		.trim();
 }
 
-export function getResultPage(
-	text: string,
-	offset = 0,
-): { content: string; offset: number; nextOffset?: number; totalChars: number } {
+export function summarizeArgs(args: unknown): string {
+	if (typeof args !== "object" || args === null) return "";
+	const { path, command, pattern } = args as Record<string, unknown>;
+	const summary = [path, command, pattern].find((value) => typeof value === "string");
+	return clip(oneLine(typeof summary === "string" ? summary : JSON.stringify(args)), 70);
+}
+
+export interface ResultPage {
+	content: string;
+	offset: number;
+	nextOffset: number | undefined;
+	totalChars: number;
+}
+
+/** Pages by UTF-16 code units without splitting a surrogate pair. */
+export function resultPage(text: string, offset = 0): ResultPage {
 	const start = Math.min(Math.max(0, offset), text.length);
 	let end = Math.min(start + RESULT_PAGE_CHARS, text.length);
-	const lastUnit = text.charCodeAt(end - 1);
-	const splitsSurrogatePair = end < text.length && lastUnit >= 0xd800 && lastUnit <= 0xdbff;
-	if (splitsSurrogatePair) end--;
+	const last = text.charCodeAt(end - 1);
+	if (end < text.length && last >= 0xd800 && last <= 0xdbff) end--;
 	return {
 		content: text.slice(start, end),
 		offset: start,
 		nextOffset: end < text.length ? end : undefined,
 		totalChars: text.length,
 	};
-}
-
-export function summarizeToolArgs(args: unknown): string {
-	if (!args || typeof args !== "object") return "";
-	const { path, command, pattern } = args as Record<string, unknown>;
-	if (typeof path === "string") return path;
-	if (typeof command === "string") return clip(command.replace(/\s+/g, " "), 70);
-	if (typeof pattern === "string") return pattern;
-	return clip(JSON.stringify(args), 70);
 }

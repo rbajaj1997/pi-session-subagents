@@ -1,81 +1,73 @@
 import type { ExtensionContext, Theme } from "@earendil-works/pi-coding-agent";
 import { type TUI, type TuiMouseEvent, type TuiMouseEventResult, truncateToWidth } from "@earendil-works/pi-tui";
-import { clip, shortModelLabel } from "../text";
-import type { Worker } from "../worker";
+import { clip, shortModel } from "../text";
+import type { Worker, WorkerStatus } from "../worker";
 
-const SPINNER = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
-const MAX_WIDGET_LINES = 12;
-const WIDGET_KEY = "subagents";
+const KEY = "subagents";
+const SPINNER = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏";
+const MAX_LINES = 12;
 
-export class SubagentWidget {
-	private ctx: ExtensionContext | undefined;
+const ICONS: Record<Exclude<WorkerStatus, "running">, [color: "success" | "error" | "dim", icon: string]> = {
+	idle: ["dim", "○"],
+	stopped: ["dim", "○"],
+	done: ["success", "✓"],
+	error: ["error", "✗"],
+};
+
+/** The worker list above the editor. One instance per TUI session. */
+export class Widget {
 	private tui: TUI | undefined;
-	private registered = false;
+	private shown = false;
 	private frame = 0;
-	private interval: ReturnType<typeof setInterval> | undefined;
-	private rowWorkers: (string | undefined)[] = [];
+	private timer: ReturnType<typeof setInterval> | undefined;
+	/** Worker name per rendered line, for click hit-testing. */
+	private lineOwners: (string | undefined)[] = [];
 
 	constructor(
-		private readonly getWorkers: () => Worker[],
+		private readonly ctx: ExtensionContext,
+		private readonly workers: () => Worker[],
 		private readonly onSelect: (name: string) => void,
-		private readonly onTui?: (tui: TUI) => void,
-		private readonly onTick?: () => void,
+		private readonly onTick: () => void,
 	) {}
 
-	attach(ctx: ExtensionContext): void {
-		this.dispose();
-		this.ctx = ctx;
-		this.refresh();
-	}
-
 	refresh(): void {
-		const ctx = this.ctx;
-		if (ctx?.mode !== "tui") return;
-		const workers = this.getWorkers();
-		if (workers.some((worker) => worker.status === "running")) {
-			this.interval ??= setInterval(() => {
+		const workers = this.workers();
+		if (!workers.some((worker) => worker.status === "running")) this.stopTimer();
+		else
+			this.timer ??= setInterval(() => {
 				this.frame++;
-				this.onTick?.();
+				this.onTick();
 				this.tui?.requestRender();
 			}, 90);
-		} else {
-			this.stopTimer();
-		}
 
-		if (workers.length === 0) {
-			if (this.registered) ctx.ui.setWidget(WIDGET_KEY, undefined);
-			this.registered = false;
-		} else if (!this.registered) {
-			ctx.ui.setWidget(WIDGET_KEY, (tui, theme) => {
+		if (workers.length > 0 && !this.shown)
+			this.ctx.ui.setWidget(KEY, (tui, theme) => {
 				this.tui = tui;
-				this.onTui?.(tui);
 				return {
 					render: (width: number) => this.render(width, theme),
 					handleMouse: (event: TuiMouseEvent) => this.handleMouse(event),
 					invalidate: () => {},
 				};
 			});
-			this.registered = true;
-		} else {
-			this.tui?.requestRender();
-		}
+		else if (workers.length === 0 && this.shown) this.ctx.ui.setWidget(KEY, undefined);
+		else this.tui?.requestRender();
+		this.shown = workers.length > 0;
 	}
 
 	dispose(): void {
 		this.stopTimer();
-		if (this.registered && this.ctx?.mode === "tui") this.ctx.ui.setWidget(WIDGET_KEY, undefined);
-		this.registered = false;
-		this.tui = undefined;
+		if (this.shown) this.ctx.ui.setWidget(KEY, undefined);
+		this.shown = false;
 	}
 
 	private stopTimer(): void {
-		clearInterval(this.interval);
-		this.interval = undefined;
+		clearInterval(this.timer);
+		this.timer = undefined;
 	}
 
 	private handleMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined {
 		if (event.button !== "left" || (event.type !== "press" && event.type !== "click")) return undefined;
-		const name = this.rowWorkers[event.y];
+		const name = this.lineOwners[event.y];
 		if (!name) return undefined;
 		if (event.type === "click") this.onSelect(name);
 		// Claiming the press is what makes Pi send the matching click.
@@ -83,41 +75,27 @@ export class SubagentWidget {
 	}
 
 	private render(width: number, theme: Theme): string[] {
-		const workers = this.getWorkers();
-		const truncate = (text: string) => truncateToWidth(text, width);
+		const workers = this.workers();
+		const branch = theme.fg("dim", "├─");
+		const rows = workers.flatMap((worker): [string, string][] => {
+			const label = `${theme.bold(worker.name)} ${theme.fg("muted", `· ${shortModel(worker.info.modelLabel)}`)}`;
+			if (worker.status === "running")
+				return [
+					[worker.name, `${branch} ${theme.fg("accent", SPINNER[this.frame % SPINNER.length] ?? "")} ${label}`],
+					[worker.name, `${theme.fg("dim", "│   ⎿")} ${theme.fg("muted", worker.activity())}`],
+				];
+			const [color, icon] = ICONS[worker.status];
+			const error = worker.error ? theme.fg("error", ` · ${clip(worker.error, 50)}`) : "";
+			return [[worker.name, `${branch} ${theme.fg(color, icon)} ${label}${error}`]];
+		});
+		const shown = rows.length < MAX_LINES ? rows : rows.slice(0, MAX_LINES - 2);
 		const running = workers.some((worker) => worker.status === "running");
 		const hint = this.tui?.mode === "fullscreen" ? theme.fg("dim", " · click to inspect") : "";
-		const rows: { line: string; name: string }[] = [];
-		for (const worker of workers) {
-			const label = `${theme.bold(worker.name)} ${theme.fg("muted", `· ${shortModelLabel(worker.info.modelLabel)}`)}`;
-			if (worker.status === "running") {
-				rows.push({
-					line: `${theme.fg("dim", "├─")} ${theme.fg("accent", SPINNER[this.frame % SPINNER.length])} ${label}`,
-					name: worker.name,
-				});
-				rows.push({
-					line: `${theme.fg("dim", "│  ")} ${theme.fg("dim", "⎿")} ${theme.fg("muted", worker.activity())}`,
-					name: worker.name,
-				});
-			} else {
-				const icon =
-					worker.status === "done"
-						? theme.fg("success", "✓")
-						: worker.status === "error"
-							? theme.fg("error", "✗")
-							: theme.fg("dim", "○");
-				const error = worker.status === "error" ? theme.fg("error", ` · ${clip(worker.error, 50)}`) : "";
-				rows.push({ line: `${theme.fg("dim", "├─")} ${icon} ${label}${error}`, name: worker.name });
-			}
-		}
-		const shown = rows.length > MAX_WIDGET_LINES - 1 ? rows.slice(0, MAX_WIDGET_LINES - 2) : rows;
-		this.rowWorkers = [undefined, ...shown.map((row) => row.name)];
+		this.lineOwners = [undefined, ...shown.map(([name]) => name)];
 		return [
-			truncate(`${theme.fg(running ? "accent" : "dim", "●")} ${theme.fg("accent", theme.bold("Subagents"))}${hint}`),
-			...shown.map((row) => truncate(row.line)),
-			...(shown.length < rows.length
-				? [truncate(theme.fg("dim", `└─ ... +${rows.length - shown.length} more`))]
-				: []),
-		];
+			`${theme.fg(running ? "accent" : "dim", "●")} ${theme.fg("accent", theme.bold("Subagents"))}${hint}`,
+			...shown.map(([, line]) => line),
+			...(shown.length < rows.length ? [theme.fg("dim", `└─ ... +${rows.length - shown.length} more`)] : []),
+		].map((line) => truncateToWidth(line, width));
 	}
 }

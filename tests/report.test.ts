@@ -1,217 +1,132 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { ReportOutbox, registerReportDelivery, type SubagentReport } from "../src/report";
-import { TestEvents } from "./helpers/events";
+import { stripVTControlCharacters } from "node:util";
+import { fauxAssistantMessage } from "@earendil-works/pi-ai";
+import { initTheme } from "@earendil-works/pi-coding-agent";
+import { finish, heldResponse, reports, setup } from "./helpers/pi";
 
-interface SentReport {
-	message: { customType: string; content: string; display: boolean; details: SubagentReport };
-	options: Parameters<ExtensionAPI["sendMessage"]>[1];
-}
-
-function report(overrides: Partial<SubagentReport> = {}): SubagentReport {
-	return {
-		agent: "scout",
-		runId: 7,
-		model: "example/small",
-		task: "Map the repository",
-		status: "done",
-		outcome: "The entry point is src/index.ts.",
-		toolUses: 2,
-		turns: 3,
-		tokens: 100,
-		duration: "1.5s",
-		sessionPath: "/sessions/scout.jsonl",
-		...overrides,
-	};
-}
-
-function setup() {
-	const messages: SentReport[] = [];
-	const notifications: { text: string; level?: string }[] = [];
-	const pi = {
-		sendMessage: (message, options) => {
-			messages.push({ message: message as SentReport["message"], options });
+test("model-visible task and error text are bounded without losing the report card data", async (t) => {
+	const { session, parent, worker, spawn } = await setup(t);
+	const task = "t".repeat(1_001);
+	const error = "e".repeat(2_001);
+	const gate = heldResponse("");
+	worker.setResponses([
+		async (context, options) => {
+			await gate.respond(context, options);
+			return fauxAssistantMessage("", { stopReason: "error", errorMessage: error });
 		},
-	} satisfies Partial<ExtensionAPI>;
-	const outbox = new ReportOutbox(pi as ExtensionAPI);
-	const context = (idle: boolean) =>
-		({
-			isIdle: () => idle,
-			hasUI: true,
+	]);
+	assert.equal((await spawn({ name: "scout", task })).isError, false);
+	await gate.entered;
+	const report = await finish(session, parent, gate.release);
+	const payload = JSON.parse(report.content) as { task: string; error: string };
+	assert.equal(payload.task, `${"t".repeat(997)}...`);
+	assert.equal(payload.error, `${"e".repeat(1997)}...`);
+	const card = report.details as { task: string; error: string };
+	assert.equal(card.task, task);
+	assert.equal(card.error, error);
+});
+
+for (const mode of ["tui", "rpc"] as const) {
+	test(`${mode}: clearing unread reports on abort only replays them in TUI mode, without waking the parent`, async (t) => {
+		const delivered = Promise.withResolvers<void>();
+		const { session, parent, worker, spawn } = await setup(t, {
+			mode,
 			ui: {
-				notify: (text: string, level?: string) => {
-					notifications.push({ text, level });
+				notify: (message) => {
+					if (message === "scout completed") delivered.resolve();
 				},
 			},
-		}) as ExtensionContext;
-	return { outbox, messages, notifications, context };
+		});
+		const work = heldResponse("Found it behind the book.");
+		worker.setResponses([work.respond]);
+		assert.equal((await spawn({ name: "scout", task: "Find my bookmark." })).isError, false);
+		await work.entered;
+		const busy = heldResponse("Interrupted.");
+		parent.appendResponses([busy.respond]);
+		const turn = session.prompt("Keep the parent busy.");
+		await busy.entered;
+		work.release();
+		await delivered.promise;
+		const calls = parent.state.callCount;
+		session.clearQueue();
+		await session.abort();
+		await turn;
+		assert.equal(parent.state.callCount, calls);
+		assert.equal(reports(session).length, 0);
+		parent.appendResponses([fauxAssistantMessage("Continuing now."), fauxAssistantMessage("Still here.")]);
+		await session.prompt("Continue.");
+		await session.prompt("One more turn.");
+		assert.equal(reports(session).length, mode === "tui" ? 1 : 0);
+		if (mode === "tui") assert.equal(reports(session)[0]?.payload.result, "Found it behind the book.");
+	});
 }
 
-test("completion sends a model-readable report, full card data, and a wake-up request", () => {
-	const { outbox, messages, notifications, context } = setup();
-	outbox.deliver(report(), context(true));
-	assert.equal(messages.length, 1);
-	assert.deepEqual(messages[0].options, {
-		deliverAs: "steer",
-		triggerTurn: true,
-	});
-	assert.equal(messages[0].message.customType, "subagent-report");
-	assert.equal(messages[0].message.display, true);
-	assert.deepEqual(JSON.parse(messages[0].message.content), {
-		agent: "scout",
-		runId: 7,
-		status: "done",
-		task: "Map the repository",
-		result: "The entry point is src/index.ts.",
-		truncated: false,
-		sessionPath: "/sessions/scout.jsonl",
-	});
-	assert.equal(messages[0].message.details.model, "example/small");
-	assert.equal(messages[0].message.details.tokens, 100);
-	assert.deepEqual(notifications, [{ text: "scout completed", level: "info" }]);
-});
-
-test("failure reports retain partial output and expose the error to the parent", () => {
-	const { outbox, messages, notifications, context } = setup();
-	outbox.deliver(
-		report({
-			status: "error",
-			error: "Provider unavailable",
-			outcome: "Partial findings",
-		}),
-		context(false),
-	);
-	const payload = JSON.parse(messages[0].message.content);
-	assert.equal(payload.status, "error");
-	assert.equal(payload.error, "Provider unavailable");
-	assert.equal(payload.result, "Partial findings");
-	assert.deepEqual(notifications, [{ text: "scout failed", level: "error" }]);
-});
-
-test("long reports preserve newlines and Unicode, advertise continuation, and retain full output for the card", () => {
-	const { outbox, messages } = setup();
-	const outcome = `${"a".repeat(11_998)}\n🚀\nRest of the result`;
-	outbox.deliver(report({ outcome }), undefined);
-	const payload = JSON.parse(messages[0].message.content);
-	assert.equal(payload.result, `${"a".repeat(11_998)}\n`);
-	assert.equal(payload.nextResultOffset, 11_999);
-	assert.equal(payload.truncated, true);
-	assert.match(payload.readMore, /manage_subagents/);
-	assert.match(payload.readMore, /inspect/);
-	assert.match(payload.readMore, /runId/);
-	assert.equal(messages[0].message.details.outcome, outcome);
-});
-
-test("model-visible task and error text are bounded without losing the full card data", () => {
-	const { outbox, messages } = setup();
-	outbox.deliver(
-		report({
-			task: "t".repeat(1_001),
-			error: "e".repeat(2_001),
-			status: "error",
-		}),
-		undefined,
-	);
-	const payload = JSON.parse(messages[0].message.content);
-	assert.ok(payload.task.length <= 1_000);
-	assert.ok(payload.task.startsWith("t".repeat(900)));
-	assert.ok(payload.error.length <= 2_000);
-	assert.ok(payload.error.startsWith("e".repeat(1_900)));
-	assert.equal(messages[0].message.details.task, "t".repeat(1_001));
-	assert.equal(messages[0].message.details.error, "e".repeat(2_001));
-});
-
-test("Escape requeues unread reports once for the next turn without waking the parent", () => {
-	const { outbox, messages, context } = setup();
-	outbox.deliver(report(), context(false));
-	outbox.resendClearedByEscape();
-	assert.equal(messages.length, 2);
-	assert.deepEqual(messages[1].message, messages[0].message);
-	assert.deepEqual(messages[1].options, { deliverAs: "nextTurn" });
-	outbox.resendClearedByEscape();
-	assert.equal(messages.length, 2);
-});
-
-test("Escape replays only undelivered reports even when the worker name is reused", () => {
-	const { outbox, messages, context } = setup();
-	outbox.deliver(report({ runId: 7, outcome: "First assignment" }), context(false));
-	outbox.deliver(report({ runId: 8, outcome: "Second assignment" }), context(false));
-	outbox.delivered(report({ runId: 7 }));
-	outbox.resendClearedByEscape();
-	assert.equal(messages.length, 3);
-	assert.equal(JSON.parse(messages[2].message.content).runId, 8);
-	assert.equal(JSON.parse(messages[2].message.content).result, "Second assignment");
-});
-
-test("reports sent while idle or without a context are not replayed by Escape", () => {
-	const { outbox, messages, context } = setup();
-	outbox.deliver(report({ runId: 7 }), context(true));
-	outbox.deliver(report({ runId: 8 }), undefined);
-	outbox.resendClearedByEscape();
-	assert.equal(messages.length, 2);
-});
-
-test("clearing the outbox discards pending replays without affecting future deliveries", () => {
-	const { outbox, messages, context } = setup();
-	outbox.deliver(report(), context(false));
-	outbox.clear();
-	outbox.resendClearedByEscape();
-	assert.equal(messages.length, 1);
-	outbox.deliver(report({ runId: 8 }), context(false));
-	outbox.resendClearedByEscape();
-	assert.equal(messages.length, 3);
-	assert.equal(JSON.parse(messages[2].message.content).runId, 8);
-});
-
-function deliverySetup() {
-	const events = new TestEvents();
-	const messages: SentReport[] = [];
-	const pi = {
-		sendMessage: (message, options) => {
-			messages.push({ message: message as SentReport["message"], options });
+test("abort replays only the unread report when a worker name is reused", async (t) => {
+	let delivered = Promise.withResolvers<void>();
+	const { session, parent, worker, spawn, manage } = await setup(t, {
+		mode: "tui",
+		ui: {
+			notify: (message) => {
+				if (message === "scout completed") delivered.resolve();
+			},
 		},
-		registerMessageRenderer: () => {},
-		on: events.on,
-	} satisfies Partial<ExtensionAPI>;
-	const api = pi as unknown as ExtensionAPI;
-	const outbox = new ReportOutbox(api);
-	registerReportDelivery(api, outbox);
-	const busy = { isIdle: () => false, hasUI: false } as ExtensionContext;
-	const reportArrives = (sent: SentReport) =>
-		events.emit(
-			{
-				type: "message_end",
-				message: { role: "custom", timestamp: Date.now(), ...sent.message },
-			},
-			busy,
-		);
-	const settle = (aborted: boolean, mode: ExtensionContext["mode"]) =>
-		events.emit(
-			{
-				type: "agent_settled",
-				aborted,
-			},
-			{ ...busy, mode },
-		);
-	return { outbox, messages, busy, reportArrives, settle };
-}
-
-test("a report that reached the parent's transcript is not resent after Escape", async () => {
-	const { outbox, messages, busy, reportArrives, settle } = deliverySetup();
-	outbox.deliver(report(), busy);
-	await reportArrives(messages[0]);
-	await settle(true, "tui");
-	assert.equal(messages.length, 1);
+	});
+	const work = heldResponse("The report was delivered.");
+	worker.setResponses([work.respond]);
+	assert.equal((await spawn({ name: "scout", task: "Finish." })).isError, false);
+	await work.entered;
+	const first = heldResponse("Busy during the report.");
+	parent.appendResponses([first.respond, fauxAssistantMessage("Read the queued report.")]);
+	const firstTurn = session.prompt("Work while the scout runs.");
+	await first.entered;
+	work.release();
+	await delivered.promise;
+	first.release();
+	await firstTurn;
+	assert.equal(reports(session).length, 1);
+	assert.equal((await manage("stop", { name: "scout" })).isError, false);
+	delivered = Promise.withResolvers<void>();
+	const replacement = heldResponse("Report from the replacement.");
+	worker.setResponses([replacement.respond]);
+	assert.equal((await spawn({ name: "scout", task: "Start over." })).isError, false);
+	await replacement.entered;
+	const busy = heldResponse("A later turn.");
+	parent.appendResponses([busy.respond]);
+	const turn = session.prompt("Start another turn.");
+	await busy.entered;
+	replacement.release();
+	await delivered.promise;
+	session.clearQueue();
+	await session.abort();
+	await turn;
+	parent.appendResponses([fauxAssistantMessage("Continuing.")]);
+	await session.prompt("Continue.");
+	assert.deepEqual(
+		reports(session).map(({ payload }) => payload.result),
+		["The report was delivered.", "Report from the replacement."],
+	);
 });
 
-test("a report Escape cleared in the TUI is resent, but not after a normal finish or outside the TUI", async () => {
-	const { outbox, messages, busy, settle } = deliverySetup();
-	outbox.deliver(report(), busy);
-	await settle(false, "tui");
-	await settle(true, "rpc");
-	assert.equal(messages.length, 1);
-	await settle(true, "tui");
-	assert.equal(messages.length, 2);
-	assert.deepEqual(messages[1].options, { deliverAs: "nextTurn" });
+test("the expanded report card renders all result lines and links to its session", async (t) => {
+	initTheme("dark", false);
+	const { session, parent, worker, spawn } = await setup(t);
+	const work = heldResponse(`${"intro ".repeat(20)}\n\n**Final finding.**`);
+	worker.setResponses([work.respond]);
+	assert.equal((await spawn({ name: "scout", task: "Review the note." })).isError, false);
+	await work.entered;
+	const report = await finish(session, parent, work.release);
+	const renderer = session.extensionRunner.getMessageRenderer(report.customType);
+	assert.ok(renderer);
+	const theme = session.extensionRunner.getUIContext().theme;
+	const render = (expanded: boolean) => {
+		const card = renderer(report, { expanded, outputPad: 0, keyHint: () => "", keyText: () => "" }, theme);
+		assert.ok(card);
+		return stripVTControlCharacters(card.render(80).join("\n"));
+	};
+	assert.doesNotMatch(render(false), /Final finding/);
+	const full = render(true);
+	assert.match(full, /scout completed/);
+	assert.match(full, /Final finding\./);
+	assert.match(full, /Session: pi --session/);
 });

@@ -1,8 +1,7 @@
 import type { AssistantMessage } from "@earendil-works/pi-ai";
-import type { AgentSession, PromptOptions } from "@earendil-works/pi-coding-agent";
-import { LATE_STEER_TURN_MESSAGE, timeoutMessage } from "./copy";
-import { formatDuration, lastLine, messageText, summarizeToolArgs } from "./text";
-import { closeWorkerSession } from "./worker-session";
+import type { AgentSession } from "@earendil-works/pi-coding-agent";
+import { closeWorkerSession } from "./session";
+import { errorText, formatDuration, summarizeArgs, textOf } from "./text";
 
 export type WorkerStatus = "idle" | "running" | "done" | "error" | "stopped";
 
@@ -21,26 +20,23 @@ export interface RunStats {
 	outcome: string;
 }
 
-type PromptDisposition = Parameters<NonNullable<PromptOptions["preflightResult"]>>[0];
-
 interface Run {
-	id: number;
-	task: string;
-	startedAt: number;
-	lastEntryBeforeRun: string | null;
-	controller: AbortController;
-	submissions: Set<Promise<void>>;
-	submitError?: unknown;
-	done?: Promise<void>;
-	endedAt?: number;
-	error?: string;
+	readonly id: number;
+	readonly task: string;
+	readonly startedAt: number;
+	readonly leafBefore: string | null;
+	readonly abort: AbortController;
+	/** Steers still being queued. The run cannot end until they land. */
+	readonly steers: Set<Promise<unknown>>;
+	end?: { at: number; error: string };
 }
 
-let lastRunIdAcrossWorkers = 0;
+let lastRunId = 0;
 
 export class Worker {
 	readonly createdAt = Date.now();
 	private run: Run | undefined;
+	private done: Promise<void> = Promise.resolve();
 	private closing: Promise<void> | undefined;
 
 	constructor(
@@ -53,8 +49,8 @@ export class Worker {
 	get status(): WorkerStatus {
 		if (this.closing) return "stopped";
 		if (!this.run) return "idle";
-		if (this.run.endedAt === undefined) return "running";
-		return this.run.error ? "error" : "done";
+		if (!this.run.end) return "running";
+		return this.run.end.error ? "error" : "done";
 	}
 
 	get task(): string {
@@ -66,189 +62,164 @@ export class Worker {
 	}
 
 	get error(): string {
-		return this.run?.error ?? "";
+		return this.run?.end?.error ?? "";
 	}
 
 	settled(): Promise<void> {
-		return this.run?.done ?? Promise.resolve();
+		return this.done;
 	}
 
 	stats(): RunStats {
 		const run = this.run;
-		if (!run) return { turns: 0, toolUses: 0, tokens: 0, durationMs: 0, outcome: "" };
-		const messages = this.runMessages(run);
-		let toolUses = 0;
-		let tokens = 0;
-		for (const message of messages) {
-			toolUses += message.content.filter((part) => part.type === "toolCall").length;
-			const usage = message.usage;
-			tokens += (usage?.input ?? 0) + (usage?.output ?? 0) + (usage?.cacheRead ?? 0) + (usage?.cacheWrite ?? 0);
-		}
-		const outcome = messageText(messages.findLast((message) => messageText(message)));
+		const messages = run ? this.runMessages(run) : [];
 		return {
 			turns: messages.length,
-			toolUses,
-			tokens,
-			durationMs: (run.endedAt ?? Date.now()) - run.startedAt,
-			outcome,
+			toolUses: messages.flatMap((message) => message.content.filter((part) => part.type === "toolCall")).length,
+			tokens: messages.reduce((sum, message) => sum + message.usage.totalTokens, 0),
+			durationMs: run ? (run.end?.at ?? Date.now()) - run.startedAt : 0,
+			outcome: messages.map((message) => textOf(message.content)).findLast(Boolean) ?? "",
 		};
 	}
 
+	/** One line describing what the worker is doing now, or how it ended. */
 	activity(): string {
 		if (this.status !== "running") return this.error || lastLine(this.stats().outcome);
-		const calls = this.pendingToolCalls().map((part) => `${part.name} ${summarizeToolArgs(part.arguments)}`.trim());
-		if (calls.length) return calls.join(", ");
-		const state = this.session.state;
-		const streaming =
-			state.streamingMessage?.role === "assistant" ? lastLine(messageText(state.streamingMessage)) : "";
-		return streaming || "thinking…";
-	}
-
-	activeToolNames(): string[] {
-		if (this.status !== "running") return [];
-		const known = new Set([...this.session.getActiveToolNames(), ...this.session.getCallableToolNames()]);
-		return this.pendingToolCalls()
-			.map((part) => part.name)
-			.filter((name) => known.has(name));
-	}
-
-	private pendingToolCalls(): { name: string; arguments: unknown }[] {
-		const state = this.session.state;
+		const calls = this.pendingToolCalls().map((call) => `${call.name} ${summarizeArgs(call.arguments)}`.trim());
+		const streaming = this.session.state.streamingMessage;
 		return (
-			lastAssistant(state.messages)?.content.flatMap((part) =>
-				part.type === "toolCall" && state.pendingToolCalls.has(part.id) ? [part] : [],
-			) ?? []
+			calls.join(", ") || (streaming?.role === "assistant" ? lastLine(textOf(streaming.content)) : "") || "thinking…"
 		);
 	}
 
-	capabilities(): { enabledTools: string[]; callableTools: string[]; missingTools: string[]; warnings: string[] } {
-		const enabledTools = this.session.getActiveToolNames();
-		return {
-			enabledTools,
-			callableTools: this.session.getCallableToolNames(),
-			missingTools: this.info.requestedTools.filter((name) => !enabledTools.includes(name)),
-			warnings: this.info.warnings,
-		};
+	/** Pending calls to tools the worker has. A model can call a name Pi then rejects. */
+	pendingToolNames(): string[] {
+		if (this.status !== "running") return [];
+		const known = new Set([...this.session.getActiveToolNames(), ...this.session.getCallableToolNames()]);
+		return this.pendingToolCalls()
+			.map((call) => call.name)
+			.filter((name) => known.has(name));
+	}
+
+	missingTools(): string[] {
+		const enabled = this.session.getActiveToolNames();
+		return this.info.requestedTools.filter((name) => !enabled.includes(name));
 	}
 
 	start(task: string, timeoutMs?: number): void {
 		if (this.closing) throw new Error(`${this.name} has been stopped.`);
 		const run: Run = {
-			id: ++lastRunIdAcrossWorkers,
+			id: ++lastRunId,
 			task,
 			startedAt: Date.now(),
-			lastEntryBeforeRun: this.session.sessionManager.getLeafId(),
-			controller: new AbortController(),
-			submissions: new Set(),
+			leafBefore: this.session.sessionManager.getLeafId(),
+			abort: new AbortController(),
+			steers: new Set(),
 		};
 		this.run = run;
-		run.done = this.execute(run, timeoutMs);
+		this.done = this.execute(run, timeoutMs);
 	}
 
 	async steer(text: string): Promise<"steer" | "handled"> {
 		const run = this.run;
-		if (!run || run.endedAt !== undefined) throw new Error(`${this.name} is not running.`);
-		return (await this.promptUntilAccepted(run, text)) === "handled" ? "handled" : "steer";
+		if (!run || run.end) throw new Error(`${this.name} is not running.`);
+		const queued = this.session.steer(text);
+		run.steers.add(queued);
+		try {
+			return (await queued) === "handled" ? "handled" : "steer";
+		} finally {
+			run.steers.delete(queued);
+		}
 	}
 
 	close(): Promise<void> {
 		this.closing ??= (async () => {
-			const run = this.run;
-			if (run && run.endedAt === undefined) this.cancel(run, new Error("Stopped."));
-			await run?.done;
+			if (this.run && !this.run.end) this.cancel(this.run, new Error("Stopped."));
+			await this.done;
 			await closeWorkerSession(this.session);
 		})();
 		return this.closing;
 	}
 
-	private async execute(run: Run, timeoutMs?: number): Promise<void> {
+	private async execute(run: Run, timeoutMs: number | undefined): Promise<void> {
 		const timer = timeoutMs
-			? setTimeout(() => this.cancel(run, new Error(timeoutMessage(formatDuration(timeoutMs)))), timeoutMs)
+			? setTimeout(() => this.cancel(run, new Error(timeoutMessage(timeoutMs))), timeoutMs)
 			: undefined;
 		let failure: unknown;
 		try {
-			await this.promptUntilAccepted(run, run.task);
-			await this.finishAcceptedPromptsAndLateSteers(run);
+			await this.session.prompt(run.task, {
+				// Pi only reports the start through this hook, so an abort that raced it must be repeated.
+				preflightResult: (disposition) => {
+					if (disposition === "started" && run.abort.signal.aborted) void this.session.abort();
+				},
+			});
+			await this.drainLateSteers(run);
 		} catch (error) {
 			failure = error;
 		}
 		clearTimeout(timer);
-		if (run.controller.signal.aborted) {
+		if (run.abort.signal.aborted) {
 			this.session.clearQueue();
-			failure = run.controller.signal.reason;
+			failure = run.abort.signal.reason;
 		}
-		failure ??= run.submitError;
-		run.endedAt = Date.now();
-		run.error = failure !== undefined ? errorText(failure) : lastTurnError(this.runMessages(run));
+		run.end = {
+			at: Date.now(),
+			error: failure === undefined ? lastTurnError(this.runMessages(run)) : errorText(failure),
+		};
 		if (!this.closing) this.onRunEnd(this);
 	}
 
-	private async finishAcceptedPromptsAndLateSteers(run: Run): Promise<void> {
-		while (true) {
-			if (run.submissions.size > 0) {
-				await Promise.all(run.submissions);
+	/** A steer queued after the last turn's queue check waits for a turn that never comes, so start one. */
+	private async drainLateSteers(run: Run): Promise<void> {
+		while (!run.abort.signal.aborted) {
+			if (run.steers.size > 0) {
+				await Promise.allSettled(run.steers);
 				continue;
 			}
-			if (run.controller.signal.aborted || run.submitError !== undefined || this.session.pendingMessageCount === 0)
-				return;
-			// A steer accepted after the last turn's queue check waits for a turn that never comes, so start one.
+			if (this.session.pendingMessageCount === 0) return;
 			await this.session.sendCustomMessage(
-				{ customType: "subagent-late-steer", content: LATE_STEER_TURN_MESSAGE, display: false },
+				{ customType: "subagent-late-steer", content: LATE_STEER_MESSAGE, display: false },
 				{ triggerTurn: true },
 			);
 		}
 	}
 
-	private promptUntilAccepted(run: Run, text: string): Promise<PromptDisposition> {
-		return new Promise((resolve, reject) => {
-			let accepted = false;
-			const work: Promise<void> = this.session
-				.prompt(text, {
-					streamingBehavior: "steer",
-					preflightResult: (disposition) => {
-						accepted = true;
-						if (disposition === "started" && run.controller.signal.aborted) void this.session.abort();
-						resolve(disposition);
-					},
-				})
-				.then(
-					() => resolve("queued"),
-					(error) => {
-						if (!accepted) reject(error);
-						else run.submitError ??= error;
-					},
-				)
-				.finally(() => run.submissions.delete(work));
-			run.submissions.add(work);
-		});
+	private cancel(run: Run, reason: Error): void {
+		if (run.abort.signal.aborted) return;
+		run.abort.abort(reason);
+		void this.session.abort();
 	}
 
-	private cancel(run: Run, reason: Error): void {
-		if (run.controller.signal.aborted) return;
-		run.controller.abort(reason);
-		void this.session.abort();
+	private pendingToolCalls(): { name: string; arguments: unknown }[] {
+		const { messages, pendingToolCalls } = this.session.state;
+		const last = messages.findLast((message): message is AssistantMessage => message.role === "assistant");
+		return (last?.content ?? []).flatMap((part) =>
+			part.type === "toolCall" && pendingToolCalls.has(part.id) ? [part] : [],
+		);
 	}
 
 	private runMessages(run: Run): AssistantMessage[] {
 		const branch = this.session.sessionManager.getBranch();
-		const start = branch.findIndex((entry) => entry.id === run.lastEntryBeforeRun) + 1;
+		const start = branch.findIndex((entry) => entry.id === run.leafBefore) + 1;
 		return branch
 			.slice(start)
 			.flatMap((entry) => (entry.type === "message" && entry.message.role === "assistant" ? [entry.message] : []));
 	}
 }
 
-function lastAssistant(messages: readonly { role: string }[]): AssistantMessage | undefined {
-	return messages.findLast((message): message is AssistantMessage => message.role === "assistant");
-}
+const LATE_STEER_MESSAGE = "The parent sent another instruction as you finished.";
+
+const timeoutMessage = (ms: number): string =>
+	`Timed out after ${formatDuration(ms)}. Its conversation is intact; send a follow-up with manage_subagents (action: "message") to continue.`;
+
+const lastLine = (text: string): string =>
+	text
+		.split("\n")
+		.map((line) => line.trim())
+		.findLast(Boolean) ?? "";
 
 function lastTurnError(messages: AssistantMessage[]): string {
 	const last = messages.at(-1);
 	if (last?.stopReason === "error") return last.errorMessage || "Model request failed.";
 	if (last?.stopReason === "aborted") return last.errorMessage || "Run was aborted.";
 	return "";
-}
-
-function errorText(error: unknown): string {
-	return error instanceof Error ? error.message : String(error);
 }

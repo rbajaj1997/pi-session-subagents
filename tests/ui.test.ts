@@ -1,6 +1,13 @@
 import assert from "node:assert/strict";
 import { type TestContext, test } from "node:test";
-import type { ExtensionContext, ExtensionUIContext, KeybindingsManager, Theme } from "@earendil-works/pi-coding-agent";
+import { stripVTControlCharacters } from "node:util";
+import { fauxAssistantMessage, fauxThinking, fauxToolCall } from "@earendil-works/pi-ai";
+import {
+	type ExtensionUIContext,
+	initTheme,
+	type KeybindingsManager,
+	type Theme,
+} from "@earendil-works/pi-coding-agent";
 import {
 	type Component,
 	type OverlayHandle,
@@ -8,234 +15,26 @@ import {
 	type TUI,
 	TuiAltScreen,
 	TuiMainScreen,
-	type TuiMouseEvent,
-	type TuiMouseEventResult,
 } from "@earendil-works/pi-tui";
-import { openInspector } from "../src/ui/conversation-viewer";
-import { SubagentWidget } from "../src/ui/widget";
-import { Worker } from "../src/worker";
-import { ControlledSession } from "./helpers/session";
+import { finish, heldResponse, setup, text } from "./helpers/pi";
 
-const theme = { fg: (_color: unknown, text: string) => text, bold: (text: string) => text } as Theme;
-type WidgetComponent = Component & { handleMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined };
-type WidgetFactory = (tui: TUI, theme: Theme) => WidgetComponent;
-
-function worker(t: TestContext, name: string, task?: string, session = new ControlledSession()) {
-	const created = new Worker(
-		name,
-		session.asAgentSession(),
-		{ modelLabel: "example/small", cwd: "/workspace", requestedTools: [], warnings: [] },
-		() => {},
-	);
-	if (task) created.start(task);
-	t.after(() => created.close());
-	return created;
+interface Overlay {
+	handle: OverlayHandle;
+	component: Component;
+	close(): void;
+	closed(): boolean;
 }
 
-function mountWidget(t: TestContext, workers: Worker[], { mode = "tui", tuiMode = "fullscreen" } = {}) {
-	const selected: string[] = [];
-	const registrations: (WidgetFactory | undefined)[] = [];
-	let component: WidgetComponent | undefined;
-	const current = () => {
-		assert.ok(component);
-		return component;
-	};
-	const ctx = {
-		mode,
-		ui: {
-			setWidget: (_key: string, factory?: WidgetFactory) => {
-				registrations.push(factory);
-				component = factory?.({ mode: tuiMode, requestRender: () => {} } as TUI, theme);
-			},
-		},
-	};
-	const widget = new SubagentWidget(
-		() => workers,
-		(name) => selected.push(name),
-	);
-	widget.attach(ctx as unknown as ExtensionContext);
-	t.after(() => widget.dispose());
-	const click = (y: number) => {
-		const position = {
-			x: 0,
-			y,
-			screenX: 0,
-			screenY: y,
-			width: 80,
-			height: 24,
-			shift: false,
-			alt: false,
-			ctrl: false,
-		};
-		current().handleMouse({ button: "left", type: "press", ...position });
-		current().handleMouse({ button: "left", type: "click", ...position });
-	};
-	return { widget, selected, registrations, click, lines: () => current().render(80) };
-}
-
-test("clicking a worker's row in the widget selects that worker, and the header selects nothing", (t) => {
-	const view = mountWidget(t, [worker(t, "scout", "Map the repository"), worker(t, "reviewer")]);
-	const lines = view.lines();
-	assert.match(lines[1], /scout/);
-	assert.match(lines[3], /reviewer/);
-	view.click(0);
-	assert.deepEqual(view.selected, []);
-	view.click(2);
-	assert.deepEqual(view.selected, ["scout"]);
-	view.click(3);
-	assert.deepEqual(view.selected, ["scout", "reviewer"]);
-});
-
-test("the click hint appears only in fullscreen mode, where clicks reach the widget", (t) => {
-	const workers = [worker(t, "scout")];
-	assert.match(mountWidget(t, workers).lines()[0], /click to inspect/);
-	assert.doesNotMatch(mountWidget(t, workers, { tuiMode: "regular" }).lines()[0], /click to inspect/);
-});
-
-test("a long list ends with a count of hidden workers that selects nothing", (t) => {
-	const workers = Array.from({ length: 12 }, (_, index) => worker(t, `worker-${index + 1}`));
-	const view = mountWidget(t, workers);
-	const lines = view.lines();
-	assert.equal(lines.length, 12);
-	assert.match(lines[lines.length - 1], /\+2 more/);
-	view.click(lines.length - 1);
-	assert.deepEqual(view.selected, []);
-});
-
-test("the widget is removed when the last worker goes, and never shown outside the TUI", (t) => {
-	const workers = [worker(t, "scout")];
-	const view = mountWidget(t, workers);
-	workers.length = 0;
-	view.widget.refresh();
-	assert.equal(view.registrations.at(-1), undefined);
-	assert.deepEqual(mountWidget(t, [worker(t, "other")], { mode: "rpc" }).registrations, []);
-});
-
-function inspectorContext({ mode = "tui", choice }: { mode?: ExtensionContext["mode"]; choice?: string } = {}) {
-	const notices: { text: string; level?: string }[] = [];
-	const overlays: {
-		options: Parameters<ExtensionUIContext["custom"]>[1];
-		frame: string[];
-		render(): string[];
-		close(): void;
-		closed(): boolean;
-	}[] = [];
-	const ctx = {
-		mode,
-		hasUI: true,
-		ui: {
-			notify: (text: string, level?: string) => {
-				notices.push({ text, level });
-			},
-			select: async (_title: string, options: string[]) =>
-				options.find((option) => option.startsWith(choice ?? "\0")),
-			custom: async (
-				factory: Parameters<ExtensionUIContext["custom"]>[0],
-				options: Parameters<ExtensionUIContext["custom"]>[1],
-			) => {
-				let closed = false;
-				const tui = { mode: "regular", terminal: { rows: 24 }, requestRender: () => {} };
-				const viewer = await factory(
-					tui as TUI,
-					theme,
-					{ matches: () => false } as unknown as KeybindingsManager,
-					() => {
-						closed = true;
-					},
-				);
-				options?.onHandle?.({} as OverlayHandle);
-				overlays.push({
-					options,
-					frame: viewer.render(80),
-					render: () => viewer.render(80),
-					close: () => {
-						assert.ok(viewer.handleInput);
-						viewer.handleInput("\x1b");
-					},
-					closed: () => closed,
-				});
-			},
-		},
-	};
-	return { ctx: ctx as unknown as ExtensionContext, notices, overlays };
-}
-
-test("the inspector opens a framed overlay for the named worker and closes on Escape", async (t) => {
-	const { ctx, overlays } = inspectorContext();
-	await openInspector(ctx, [worker(t, "scout", "Map the repository"), worker(t, "reviewer")], "scout");
-	assert.equal(overlays.length, 1);
-	assert.equal(overlays[0].options?.overlay, true);
-	assert.match(overlays[0].frame[0], /^╭─+╮$/);
-	assert.match(overlays[0].frame[1], /scout/);
-	assert.match(overlays[0].frame[2], /Map the repository/);
-	overlays[0].close();
-	assert.equal(overlays[0].closed(), true);
-});
-
-test("the inspector shows whole minutes and accumulates cost across assignments", async (t) => {
-	t.mock.timers.enable({ apis: ["Date"], now: 1_000 });
-	const { ctx, overlays } = inspectorContext();
-	const session = new ControlledSession();
-	const scout = worker(t, "scout", "First assignment", session);
-	await openInspector(ctx, [scout], "scout");
-	const header = () => overlays[0].render()[1];
-
-	t.mock.timers.tick(59_999);
-	assert.match(header(), /<1m · ~\$0\.000 total/);
-	assert.doesNotMatch(header(), /⟳/);
-	t.mock.timers.tick(1);
-	session.recordedUsageCosts.push(0.123);
-	assert.match(header(), / · 1m · ~\$0\.123 total/);
-
-	t.mock.timers.tick(14_000);
-	session.requests[0].finish();
-	await scout.settled();
-	t.mock.timers.tick(60_000);
-	assert.match(header(), / · 1m · ~\$0\.123 total/);
-
-	scout.start("Follow-up assignment");
-	assert.match(header(), /<1m · ~\$0\.123 total/);
-	session.recordedUsageCosts.push(0.02);
-	assert.match(header(), /<1m · ~\$0\.143 total/);
-});
-
-test("without a name the inspector asks which worker to open", async (t) => {
-	const workers = [worker(t, "scout"), worker(t, "reviewer")];
-	const chosen = inspectorContext({ choice: "reviewer" });
-	await openInspector(chosen.ctx, workers);
-	assert.match(chosen.overlays[0].frame[1], /reviewer/);
-	const cancelled = inspectorContext();
-	await openInspector(cancelled.ctx, workers);
-	assert.deepEqual(cancelled.overlays, []);
-});
-
-test("the inspector explains instead of opening when it cannot show a worker", async (t) => {
-	const outsideTui = inspectorContext({ mode: "rpc" });
-	await openInspector(outsideTui.ctx, [worker(t, "scout")], "scout");
-	const unknown = inspectorContext();
-	await openInspector(unknown.ctx, [worker(t, "scout")], "missing");
-	const empty = inspectorContext();
-	await openInspector(empty.ctx, []);
-	for (const { overlays, notices } of [outsideTui, unknown, empty]) {
-		assert.deepEqual(overlays, []);
-		assert.equal(notices.length, 1);
-	}
-	assert.equal(outsideTui.notices[0].level, "warning");
-	assert.equal(unknown.notices[0].level, "error");
-});
-
-function fullscreenInspector(
-	t: TestContext,
-	{ boundsAvailable = true, routingAvailable = true, regularMode = false } = {},
-) {
+function screen(t: TestContext, regular: boolean, hasRouting: boolean) {
 	let input = (_data: string) => {};
+	let backgroundClicks = 0;
 	const noop = () => {};
 	const terminal: Terminal & { rows: number; columns: number } = {
 		rows: 24,
 		columns: 100,
 		kittyProtocolActive: false,
-		start: (onInput) => {
-			input = onInput;
+		start: (read) => {
+			input = read;
 		},
 		stop: noop,
 		drainInput: async () => {},
@@ -250,23 +49,15 @@ function fullscreenInspector(
 		setProgress: noop,
 		setProgramStatus: noop,
 	};
-	const tui = regularMode ? new TuiMainScreen(terminal, false) : new TuiAltScreen(terminal, false);
-	let routingHooks = 0;
-	// Match Pi's proxy behavior for one renderer: function identity and descriptors are not preserved.
-	// Renderer replacement is omitted because Pi blocks switching while overlays are open.
-	const reference = new Proxy({} as TUI, {
-		get: (_target, property) => {
-			if (!routingAvailable && property === "dispatchMouseToOverlay") return undefined;
-			const value = Reflect.get(tui, property, tui);
-			return typeof value === "function" ? (...args: unknown[]) => Reflect.apply(value, tui, args) : value;
-		},
-		set: (_target, property, value) => {
-			if (property === "dispatchMouseToOverlay") routingHooks++;
-			return Reflect.set(tui, property, value, tui);
+	const tui = regular ? new TuiMainScreen(terminal, false) : new TuiAltScreen(terminal, false);
+	const ref = new Proxy(tui, {
+		get: (target, property) => {
+			if (!hasRouting && property === "dispatchMouseToOverlay") return undefined;
+			const value: unknown = Reflect.get(target, property, target);
+			return typeof value === "function" ? (...args: unknown[]) => Reflect.apply(value, target, args) : value;
 		},
 	});
-	let backgroundClicks = 0;
-	const background: Component = {
+	const root: Component = {
 		render: (width) => Array.from({ length: terminal.rows }, () => "background".padEnd(width)),
 		invalidate: noop,
 		handleMouse: (event) => {
@@ -274,280 +65,391 @@ function fullscreenInspector(
 			return { handled: true };
 		},
 	};
-	if (tui instanceof TuiAltScreen) tui.setLayoutRoot(background);
-	else tui.addChild(background);
+	if (tui instanceof TuiAltScreen) tui.setLayoutRoot(root);
+	else tui.addChild(root);
 	tui.start();
-	const workers = [worker(t, "scout", "Map the repository"), worker(t, "reviewer")];
-	type Mounted = { handle: OverlayHandle; closed: boolean; dispose(): void };
-	const mounted: Mounted[] = [];
-	let ready = Promise.withResolvers<Mounted>();
-	const ctx = {
-		mode: "tui",
-		hasUI: true,
-		ui: {
-			custom: async (
-				factory: Parameters<ExtensionUIContext["custom"]>[0],
-				options: Parameters<ExtensionUIContext["custom"]>[1],
-			) => {
-				const completion = Promise.withResolvers<void>();
-				const viewer = await factory(
-					reference,
-					theme,
-					{ matches: () => false } as unknown as KeybindingsManager,
-					() => {
-						entry.dispose();
-						completion.resolve();
-					},
-				);
-				const overlayOptions =
-					typeof options?.overlayOptions === "function" ? options.overlayOptions() : options?.overlayOptions;
-				const handle = tui.showOverlay(viewer, overlayOptions);
-				const entry: Mounted = {
-					handle,
-					closed: false,
-					dispose: () => {
-						if (entry.closed) return;
-						entry.closed = true;
-						handle.hide();
-						viewer.dispose?.();
-					},
-				};
-				mounted.push(entry);
-				options?.onHandle?.(
-					boundsAvailable ? handle : ({ ...handle, getBounds: undefined } as unknown as OverlayHandle),
-				);
-				tui.renderNow();
-				ready.resolve(entry);
-				return completion.promise;
-			},
-		},
-	} as unknown as ExtensionContext;
-	t.after(() => {
-		for (const entry of mounted) entry.dispose();
-		tui.stop();
-	});
-	const mouse = (button: number, x: number, y: number, release = false) =>
-		input(`\x1b[<${button};${x + 1};${y + 1}${release ? "m" : "M"}`);
+	t.after(() => tui.stop());
+	const mouse = (button: number, col: number, row: number, release = false) =>
+		input(`\x1b[<${button};${col + 1};${row + 1}${release ? "m" : "M"}`);
 	return {
 		tui,
+		ref,
 		terminal,
-		workers,
-		input,
+		input: (data: string) => input(data),
 		mouse,
+		click: (col: number, row: number, button = 0) => {
+			mouse(button, col, row);
+			mouse(button, col, row, true);
+		},
 		backgroundClicks: () => backgroundClicks,
-		routingHooks: () => routingHooks,
-		open: async (name = "scout") => {
-			ready = Promise.withResolvers<Mounted>();
-			const finished = openInspector(ctx, workers, name);
-			const entry = await ready.promise;
-			return { ...entry, isClosed: () => entry.closed, finished };
-		},
-		click: (x: number, y: number) => {
-			mouse(0, x, y);
-			mouse(0, x, y, true);
-		},
 	};
 }
 
-test("an outside click dismisses the inspector, not the worker, and does not activate the main session", async (t) => {
-	const view = fullscreenInspector(t);
-	const inspector = await view.open();
-	view.mouse(0, 0, 10);
-	assert.equal(inspector.isClosed(), false);
-	view.mouse(0, 0, 10, true);
-	await inspector.finished;
-	assert.equal(inspector.isClosed(), true);
-	assert.equal(view.workers[0].status, "running");
-	assert.equal(view.backgroundClicks(), 0);
-	view.tui.renderNow();
-	view.click(0, 10);
-	assert.equal(view.backgroundClicks(), 1);
-});
-
-test("the entire framed inspector stays open on inside clicks", async (t) => {
-	const view = fullscreenInspector(t);
-	const inspector = await view.open();
-	const bounds = inspector.handle.getBounds();
-	assert.ok(bounds);
-	for (const [x, y] of [
-		[bounds.col, bounds.row],
-		[bounds.col + 2, bounds.row + 1],
-		[bounds.col + 2, bounds.row + 2],
-		[bounds.col + 2, bounds.row + 5],
-		[bounds.col + 2, bounds.row + bounds.height - 2],
-		[bounds.col + bounds.width - 1, bounds.row + bounds.height - 1],
-	]) {
-		view.click(x, y);
-		assert.equal(inspector.isClosed(), false);
-	}
-	view.mouse(0, bounds.col + 3, bounds.row + 5);
-	view.mouse(32, bounds.col + 6, bounds.row + 5);
-	view.mouse(0, bounds.col + 6, bounds.row + 5, true);
-	assert.equal(inspector.isClosed(), false);
-	assert.equal(view.backgroundClicks(), 0);
-});
-
-test("wheel input and inside-to-outside drags do not dismiss the inspector", async (t) => {
-	const view = fullscreenInspector(t);
-	const inspector = await view.open();
-	view.mouse(65, 0, 10);
-	const bounds = inspector.handle.getBounds();
-	assert.ok(bounds);
-	view.mouse(0, bounds.col + 3, bounds.row + 5);
-	view.mouse(32, 0, 10);
-	view.mouse(0, 0, 10, true);
-	assert.equal(inspector.isClosed(), false);
-	assert.equal(view.backgroundClicks(), 0);
-});
-
-test("right and middle clicks outside do not dismiss the inspector", async (t) => {
-	const view = fullscreenInspector(t);
-	const inspector = await view.open();
-	for (const button of [1, 2]) {
-		view.mouse(button, 0, 10);
-		view.mouse(button, 0, 10, true);
-		assert.equal(inspector.isClosed(), false);
-	}
-});
-
-test("modifier-left-clicks outside dismiss without activating the main session", async (t) => {
-	const view = fullscreenInspector(t);
-	for (const modifier of [4, 8, 16]) {
-		const inspector = await view.open();
-		view.mouse(modifier, 0, 10);
-		view.mouse(modifier, 0, 10, true);
-		await inspector.finished;
-		assert.equal(inspector.isClosed(), true);
-		assert.equal(view.backgroundClicks(), 0);
-	}
-});
-
-test("outside-click boundaries follow the rendered panel after resizing", async (t) => {
-	const view = fullscreenInspector(t);
-	const inspector = await view.open();
-	view.click(6, 10);
-	assert.equal(inspector.isClosed(), false);
-	view.terminal.columns = 200;
-	view.tui.renderNow();
-	view.click(6, 10);
-	await inspector.finished;
-	assert.equal(inspector.isClosed(), true);
-});
-
-test("another focused overlay receives its clicks without dismissing the inspector", async (t) => {
-	const view = fullscreenInspector(t);
-	const inspector = await view.open();
-	let clicks = 0;
-	const other = view.tui.showOverlay(
-		{
-			render: () => ["Another overlay"],
-			invalidate: () => {},
-			handleMouse: (event) => {
-				if (event.type === "click") clicks++;
-				return { handled: true };
-			},
+async function mount(
+	t: TestContext,
+	{ regular = false, hasBounds = true, hasRouting = true, mode = "tui" as "tui" | "rpc" } = {},
+) {
+	initTheme("dark", false);
+	const view = screen(t, regular, hasRouting);
+	let ready = Promise.withResolvers<Overlay>();
+	let widget: Component | undefined;
+	let selected: string | undefined;
+	const opened = new Set<Overlay>();
+	const notices: string[] = [];
+	const ui: Partial<ExtensionUIContext> = {
+		notify: (message) => {
+			notices.push(message);
 		},
-		{ row: 0, col: 0, width: 20 },
-	);
-	view.tui.renderNow();
-	view.click(0, 0);
+		select: async (_title, options) => options.find((option) => option.startsWith(`${selected} [`)),
+		setWidget: (_key: string, factory?: string[] | ((tui: TUI, theme: Theme) => Component)) => {
+			widget =
+				typeof factory === "function"
+					? factory(view.ref, app.session.extensionRunner.getUIContext().theme)
+					: undefined;
+		},
+		custom: async <T>(
+			factory: Parameters<ExtensionUIContext["custom"]>[0],
+			options?: Parameters<ExtensionUIContext["custom"]>[1],
+		) => {
+			const completion = Promise.withResolvers<T>();
+			const theme = app.session.extensionRunner.getUIContext().theme;
+			const keys = {
+				matches: (data: string, name: string) => data === "x" && name === "app.thinking.toggle",
+			} as KeybindingsManager;
+			const component = await factory(view.ref, theme, keys, (result) => {
+				completion.resolve(result as T);
+				overlay.close();
+			});
+			const overlayOptions =
+				typeof options?.overlayOptions === "function" ? options.overlayOptions() : options?.overlayOptions;
+			const handle = view.tui.showOverlay(component, overlayOptions);
+			const overlay: Overlay = {
+				handle,
+				component,
+				close: () => {
+					if (opened.delete(overlay)) {
+						handle.hide();
+						component.dispose?.();
+						completion.resolve(undefined as T);
+					}
+				},
+				closed: () => !opened.has(overlay),
+			};
+			opened.add(overlay);
+			options?.onHandle?.(hasBounds ? handle : { ...handle, getBounds: () => undefined });
+			view.tui.renderNow();
+			ready.resolve(overlay);
+			return completion.promise;
+		},
+	};
+	const app = await setup(t, { mode, ui });
+	t.after(() => {
+		for (const overlay of opened) overlay.close();
+	});
+	return {
+		...view,
+		...app,
+		notices,
+		currentWidget: () => widget,
+		open: async (name: string, choose?: string) => {
+			selected = choose;
+			ready = Promise.withResolvers<Overlay>();
+			const command = app.session.prompt(`/subagents:inspect ${name}`);
+			const overlay = await Promise.race([ready.promise, command.then(() => undefined)]);
+			assert.ok(overlay, `No overlay: ${notices.join(", ")} ${app.errors.join(", ")}`);
+			return overlay;
+		},
+		waitForOverlay: () => ready.promise,
+	};
+}
+
+const rendered = (component: Component) => stripVTControlCharacters(component.render(80).join("\n"));
+
+test("the widget selects worker rows but not its header or overflow, and disappears when empty", async (t) => {
+	const app = await mount(t);
+	for (let n = 0; n < 12; n++) assert.equal((await app.spawn({ name: `scout-${n}` })).isError, false);
+	const widget = app.currentWidget();
+	assert.ok(widget);
+	assert.match(rendered(widget), /click to inspect/);
+	assert.match(rendered(widget), /\+2 more/);
+	const click = (y: number, type: "press" | "click" = "click") =>
+		widget.handleMouse?.({
+			type,
+			x: 0,
+			y,
+			screenX: 0,
+			screenY: y,
+			width: 80,
+			height: 12,
+			button: "left",
+			shift: false,
+			alt: false,
+			ctrl: false,
+		});
+	assert.equal(click(0), undefined);
+	assert.equal(click(11), undefined);
+	assert.deepEqual(click(2, "press"), { handled: true });
+	assert.deepEqual(click(2), { handled: true });
+	const inspector = await app.waitForOverlay();
+	assert.match(rendered(inspector.component), /scout-1 ·/);
+	app.input("q");
+	await app.session.prompt("/subagents off");
+	assert.equal(app.currentWidget(), undefined);
+});
+
+test("the inspector picks a worker by name or menu and explains when it cannot open", async (t) => {
+	const app = await mount(t, { regular: true });
+	await app.session.prompt("/subagents:inspect");
+	assert.match(app.notices.at(-1) ?? "", /No subagents/);
+	assert.equal((await app.spawn({ name: "scout" })).isError, false);
+	const widget = app.currentWidget();
+	assert.ok(widget);
+	assert.doesNotMatch(rendered(widget), /click to inspect/);
+	await app.session.prompt("/subagents:inspect missing");
+	assert.match(app.notices.at(-1) ?? "", /Unknown subagent: missing/);
+	await app.session.prompt("/subagents:inspect");
+	const overlay = await app.open("", "scout");
+	assert.match(rendered(overlay.component), /^╭─+╮\n.*scout/);
+	app.input("q");
+	assert.equal(overlay.closed(), true);
+});
+
+test("outside left clicks dismiss without activating the main view, while other gestures stay in the inspector", async (t) => {
+	const app = await mount(t);
+	const work = heldResponse("Done.");
+	app.worker.setResponses([work.respond]);
+	assert.equal((await app.spawn({ name: "scout", task: "Work." })).isError, false);
+	await work.entered;
+	const overlay = await app.open("scout");
+	const bounds = overlay.handle.getBounds();
+	assert.ok(bounds);
+	app.click(bounds.col, bounds.row);
+	app.click(bounds.col + bounds.width - 1, bounds.row + bounds.height - 1);
+	app.mouse(65, 0, 10);
+	app.click(0, 10, 1);
+	app.click(0, 10, 2);
+	const baseline = app.backgroundClicks();
+	for (const col of [0, bounds.col + 2]) {
+		app.mouse(0, col, 10);
+		app.mouse(32, 1, 10);
+		app.mouse(32, col, 10);
+		app.mouse(0, col, 10, true);
+	}
+	assert.equal(overlay.closed(), false);
+	assert.equal(app.backgroundClicks(), baseline);
+	app.mouse(4, 0, 10);
+	assert.equal(overlay.closed(), false);
+	app.mouse(4, 0, 10, true);
+	assert.equal(overlay.closed(), true);
+	assert.equal(app.backgroundClicks(), baseline);
+	app.tui.renderNow();
+	app.click(0, 10);
+	assert.equal(app.backgroundClicks(), baseline + 1);
+	assert.match(text(await app.manage("list")), /scout \[running/);
+});
+
+test("outside-click routing tracks resize and overlay focus, and restores background clicks after reopening", async (t) => {
+	const app = await mount(t);
+	assert.equal((await app.spawn({ name: "scout" })).isError, false);
+	const first = await app.open("scout");
+	app.click(6, 10);
+	assert.equal(first.closed(), false);
+	app.terminal.columns = 200;
+	app.tui.renderNow();
+	app.click(6, 10);
+	assert.equal(first.closed(), true);
+	const second = await app.open("scout");
+	let clicks = 0;
+	const other: Component = {
+		render: () => ["Other"],
+		invalidate: () => {},
+		handleMouse: (event) => {
+			if (event.type === "click") clicks++;
+			return { handled: true };
+		},
+	};
+	const focused = app.tui.showOverlay(other, { row: 0, col: 0, width: 20 });
+	app.tui.renderNow();
+	app.click(0, 0);
 	assert.equal(clicks, 1);
-	assert.equal(inspector.isClosed(), false);
-	other.hide();
-	view.tui.renderNow();
-	view.click(0, 10);
-	await inspector.finished;
-});
-
-test("an outside click on a non-capturing overlay dismisses only the inspector", async (t) => {
-	const view = fullscreenInspector(t);
-	const inspector = await view.open();
-	let clicks = 0;
-	const other = view.tui.showOverlay(
-		{
-			render: () => ["Passive overlay"],
-			invalidate: () => {},
-			handleMouse: (event) => {
-				if (event.type === "click") clicks++;
-				return { handled: true };
-			},
-		},
-		{ row: 0, col: 0, width: 20, nonCapturing: true },
-	);
-	view.tui.renderNow();
-	view.click(0, 0);
-	await inspector.finished;
-	assert.equal(clicks, 0);
-	assert.equal(view.backgroundClicks(), 0);
-	other.hide();
-});
-
-test("Escape cleanup and reopening preserve outside-click dismissal", async (t) => {
-	const view = fullscreenInspector(t);
-	for (const key of ["\x1b", "q"]) {
-		const inspector = await view.open();
-		view.input(key);
-		await inspector.finished;
-		view.tui.renderNow();
-		view.click(0, 10);
-	}
-	assert.equal(view.backgroundClicks(), 2);
-	const reopened = await view.open();
-	view.click(0, 10);
-	await reopened.finished;
-	assert.equal(view.backgroundClicks(), 2);
-	assert.equal(view.routingHooks(), 1);
-});
-
-test("inspectors can be disposed out of order without leaving mouse interception behind", async (t) => {
-	const view = fullscreenInspector(t);
-	const first = await view.open();
-	const second = await view.open("reviewer");
-	first.dispose();
-	view.tui.renderNow();
-	view.click(0, 10);
-	await second.finished;
-	assert.equal(view.backgroundClicks(), 0);
-	view.tui.renderNow();
-	view.click(0, 10);
-	assert.equal(view.backgroundClicks(), 1);
-});
-
-test("outside drags, including a return to the press point, do not dismiss or activate the main session", async (t) => {
-	const view = fullscreenInspector(t);
-	const inspector = await view.open();
-	for (const returnToStart of [false, true]) {
-		view.mouse(0, 0, 10);
-		view.mouse(32, 1, 10);
-		if (returnToStart) view.mouse(32, 0, 10);
-		view.mouse(0, returnToStart ? 0 : 1, 10, true);
-		assert.equal(inspector.isClosed(), false);
-		assert.equal(view.backgroundClicks(), 0);
-	}
+	assert.equal(second.closed(), false);
+	focused.hide();
+	const passive = app.tui.showOverlay(other, { row: 0, col: 0, width: 20, nonCapturing: true });
+	app.tui.renderNow();
+	app.click(0, 0);
+	assert.equal(clicks, 1);
+	assert.equal(second.closed(), true);
+	passive.hide();
+	const third = await app.open("scout");
+	app.input("q");
+	assert.equal(third.closed(), true);
+	app.tui.renderNow();
+	app.click(0, 10);
+	assert.equal(app.backgroundClicks(), 1);
 });
 
 for (const missing of ["bounds", "routing"] as const) {
-	test(`missing overlay ${missing} leaves mouse routing unchanged and keyboard dismissal available`, async (t) => {
-		const view = fullscreenInspector(t, {
-			boundsAvailable: missing !== "bounds",
-			routingAvailable: missing !== "routing",
-		});
-		const inspector = await view.open();
-		view.click(0, 10);
-		assert.equal(inspector.isClosed(), false);
-		assert.equal(view.backgroundClicks(), 1);
-		assert.equal(view.routingHooks(), 0);
-		view.input("\x1b");
-		await inspector.finished;
-		assert.equal(inspector.isClosed(), true);
+	test(`without fullscreen overlay ${missing}, mouse bypasses dismissal and the keyboard still closes it`, async (t) => {
+		const app = await mount(t, { hasBounds: missing !== "bounds", hasRouting: missing !== "routing" });
+		assert.equal((await app.spawn({ name: "scout" })).isError, false);
+		const overlay = await app.open("scout");
+		app.click(0, 10);
+		assert.equal(overlay.closed(), false);
+		assert.equal(app.backgroundClicks(), 1);
+		app.input("q");
+		assert.equal(overlay.closed(), true);
 	});
 }
 
-test("regular mode keeps keyboard dismissal without installing mouse interception", async (t) => {
-	const view = fullscreenInspector(t, { regularMode: true });
-	const inspector = await view.open();
-	assert.equal(view.routingHooks(), 0);
-	view.input("q");
-	await inspector.finished;
-	assert.equal(inspector.isClosed(), true);
+test("the live inspector follows the transcript and End resumes following after scrolling up", async (t) => {
+	const app = await mount(t);
+	const task = Array.from({ length: 30 }, (_, i) => `Task line ${i}`).join("\n");
+	const work = heldResponse("Last line of the answer.");
+	app.worker.setResponses([work.respond]);
+	assert.equal((await app.spawn({ name: "scout", task })).isError, false);
+	await work.entered;
+	const overlay = await app.open("scout");
+	assert.match(rendered(overlay.component), /<1m · ~\$0\.000 total/);
+	assert.match(rendered(overlay.component), /Task line 29/);
+	overlay.component.handleInput?.("\x1b[H");
+	assert.doesNotMatch(rendered(overlay.component), /Task line 29/);
+	assert.match(rendered(overlay.component), /End follows/);
+	await finish(app.session, app.parent, work.release);
+	assert.doesNotMatch(rendered(overlay.component), /Last line of the answer/);
+	overlay.component.handleInput?.("\x1b[F");
+	assert.match(rendered(overlay.component), /Last line of the answer/);
+	overlay.component.handleInput?.("\x1b");
+	assert.equal(overlay.closed(), true);
+});
+
+test("RPC never shows the widget and points users to tool inspection", async (t) => {
+	const app = await mount(t, { mode: "rpc" });
+	assert.equal((await app.spawn()).isError, false);
+	assert.equal(app.currentWidget(), undefined);
+	await app.session.prompt("/subagents:inspect worker");
+	assert.match(app.notices.at(-1) ?? "", /Use manage_subagents/);
+});
+
+test("dismissing a lower inspector out of order does not consume clicks after the focused one closes", async (t) => {
+	const app = await mount(t);
+	assert.equal((await app.spawn({ name: "scout" })).isError, false);
+	const lower = await app.open("scout");
+	const upper = await app.open("scout");
+	lower.close();
+	app.tui.renderNow();
+	app.click(0, 10);
+	assert.equal(upper.closed(), true);
+	assert.equal(app.backgroundClicks(), 0);
+	app.tui.renderNow();
+	app.click(0, 10);
+	assert.equal(app.backgroundClicks(), 1);
+});
+
+test("the inspector keeps total cost across runs and measures elapsed whole minutes for the current run", async (t) => {
+	const app = await mount(t);
+	// Faux provides counts but always zero cost. Add a fixed recorded charge for each reply.
+	app.install((pi) => {
+		pi.on("message_end", ({ message }) => {
+			if (message.role !== "assistant") return;
+			return {
+				message: {
+					...message,
+					usage: {
+						...message.usage,
+						cost: { input: 0, output: 0.123, cacheRead: 0, cacheWrite: 0, total: 0.123 },
+					},
+				},
+			};
+		});
+	});
+	t.mock.timers.enable({ apis: ["Date"], now: 1_000 });
+	const work = heldResponse("First paid response.");
+	app.worker.setResponses([work.respond]);
+	assert.equal((await app.spawn({ name: "scout", task: "Work." })).isError, false);
+	await work.entered;
+	const overlay = await app.open("scout");
+	const cost = () => Number(rendered(overlay.component).match(/~\$([0-9.]+) total/)?.[1]);
+	t.mock.timers.tick(59_999);
+	assert.match(rendered(overlay.component), /<1m/);
+	t.mock.timers.tick(1);
+	assert.match(rendered(overlay.component), / · 1m ·/);
+	await finish(app.session, app.parent, work.release);
+	const first = cost();
+	assert.equal(first, 0.123);
+	t.mock.timers.tick(60_000);
+	assert.match(rendered(overlay.component), / · 1m ·/);
+	const next = heldResponse("Second paid response.");
+	app.worker.setResponses([next.respond]);
+	assert.equal((await app.manage("message", { name: "scout", message: "More work." })).isError, false);
+	await next.entered;
+	assert.match(rendered(overlay.component), /<1m/);
+	assert.equal(cost(), first);
+	await finish(app.session, app.parent, next.release);
+	assert.equal(cost(), 0.246);
+});
+
+test("the inspector can hide thinking without changing the parent and uses native tool cards", async (t) => {
+	const app = await mount(t);
+	const work = heldResponse("Finished.");
+	app.worker.setResponses([
+		fauxAssistantMessage([fauxThinking("A private thought."), fauxToolCall("read", { path: "missing-note" })]),
+		work.respond,
+	]);
+	assert.equal((await app.spawn({ name: "scout", task: "Read a note." })).isError, false);
+	await work.entered;
+	const overlay = await app.open("scout");
+	const content = rendered(overlay.component);
+	assert.match(content, /A private thought/);
+	assert.match(content, /missing-note/);
+	const previous = app.session.settingsManager.getHideThinkingBlock();
+	overlay.component.handleInput?.("x");
+	assert.doesNotMatch(rendered(overlay.component), /A private thought/);
+	assert.equal(app.session.settingsManager.getHideThinkingBlock(), previous);
+	await finish(app.session, app.parent, work.release);
+});
+
+test("a partially streamed inspect call renders safely and its completed result expands to show the session", async (t) => {
+	const app = await mount(t);
+	assert.equal((await app.spawn()).isError, false);
+	const result = await app.manage("inspect", { name: "worker" });
+	assert.equal(result.isError, false);
+	const tool = app.session.getToolDefinition("manage_subagents");
+	assert.ok(tool?.renderCall && tool.renderResult);
+	const theme = app.session.extensionRunner.getUIContext().theme;
+	const renderContext = {
+		args: {},
+		toolCallId: result.toolCallId,
+		invalidate: () => {},
+		lastComponent: undefined,
+		state: {},
+		cwd: app.cwd,
+		executionStarted: true,
+		argsComplete: false,
+		isPartial: false,
+		expanded: false,
+		showImages: false,
+		isError: false,
+		durationMs: undefined,
+		outputPad: 0,
+		keyText: () => "",
+		keyHint: () => "",
+	};
+	for (const partial of [{}, { request: {} }, { request: { action: "inspect" } }]) {
+		const call = tool.renderCall(partial, theme, renderContext);
+		assert.match(rendered(call), /manage_subagents/);
+		assert.doesNotMatch(rendered(call), /undefined/);
+	}
+	const brief = tool.renderResult(
+		{ ...result, details: result.details },
+		{ expanded: false, isPartial: false },
+		theme,
+		renderContext,
+	);
+	const full = tool.renderResult({ ...result, details: result.details }, { expanded: true, isPartial: false }, theme, {
+		...renderContext,
+		expanded: true,
+	});
+	assert.match(rendered(brief), /more lines/);
+	assert.doesNotMatch(rendered(brief), /Session file:/);
+	assert.match(rendered(full), /Session file:/);
 });

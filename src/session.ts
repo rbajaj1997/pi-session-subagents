@@ -12,17 +12,17 @@ import {
 	getAgentDir,
 	hasTrustRequiringProjectResources,
 	type LoadExtensionsResult,
-	type ModelRuntime,
 	ProjectTrustStore,
 	SessionManager,
 	SettingsManager,
 } from "@earendil-works/pi-coding-agent";
-import { isSubagentTool, WORKER_SYSTEM_PROMPT } from "./copy";
-import { resolveModel, type WorkerModel } from "./model-resolver";
+import { isSubagentTool } from "./tools";
+
+export type WorkerModel = NonNullable<ExtensionContext["model"]>;
 
 export interface WorkerSessionOptions {
 	cwd: string;
-	model?: string;
+	model: string | undefined;
 	thinking: ThinkingLevel;
 	tools: string[];
 	onExtensionError: (message: string) => void;
@@ -34,7 +34,16 @@ export interface WorkerSession {
 	warnings: string[];
 }
 
-export function resolveWorkerCwd(parentCwd: string, cwd: string | undefined): string {
+const SYSTEM_PROMPT = `You are a session-scoped worker subagent created by a parent pi session.
+
+Important rules:
+- You have your own isolated context window and conversation history.
+- Do not assume access to the parent agent's hidden reasoning or other subagents' context.
+- Focus only on the current delegated task.
+- If you receive a later instruction, treat it as a continuation or steering update from the parent.
+- When you finish, end with a concise final answer describing the result.`;
+
+export function resolveCwd(parentCwd: string, cwd: string | undefined): string {
 	const resolved = realpathSync(resolve(parentCwd, cwd || "."));
 	if (!statSync(resolved).isDirectory()) throw new Error(`Not a directory: ${resolved}`);
 	return resolved;
@@ -46,25 +55,31 @@ export async function createWorkerSession(
 ): Promise<WorkerSession> {
 	const { cwd, tools } = options;
 	const agentDir = getAgentDir();
-	const projectTrusted =
+	const trusted =
 		cwd === realpathSync(ctx.cwd) ? ctx.isProjectTrusted() : new ProjectTrustStore(agentDir).get(cwd) === true;
 	const services = await createAgentSessionServices({
 		cwd,
 		agentDir,
-		settingsManager: SettingsManager.create(cwd, agentDir, { projectTrusted }),
+		settingsManager: SettingsManager.create(cwd, agentDir, { projectTrusted: trusted }),
 		resourceLoaderOptions: {
 			noPromptTemplates: true,
 			noThemes: true,
-			extensionFactories: cliBuiltinExtensionsNeededBy(tools),
+			extensionFactories: builtinExtensionsFor(tools),
 			extensionsOverride: withoutSubagentExtensions,
-			appendSystemPrompt: [WORKER_SYSTEM_PROMPT],
+			appendSystemPrompt: [SYSTEM_PROMPT],
 		},
 	});
+	const runtime = services.modelRuntime;
 
 	let created: Awaited<ReturnType<typeof createAgentSessionFromServices>>;
 	let model: WorkerModel;
 	try {
-		model = await pickModel(services.modelRuntime, options.model, ctx);
+		const parent = ctx.model && runtime.getModel(ctx.model.provider, ctx.model.id);
+		if (!options.model?.trim() && ctx.model && !parent)
+			throw new Error(
+				`Model ${ctx.model.provider}/${ctx.model.id} is not registered in the worker's independent runtime. Parent-only provider/model overrides are not inherited.`,
+			);
+		model = resolveModel(options.model, await runtime.getAvailable(), parent);
 		created = await createAgentSessionFromServices({
 			services,
 			sessionManager: SessionManager.create(cwd, join(agentDir, "subagent-sessions"), {
@@ -75,13 +90,13 @@ export async function createWorkerSession(
 			tools,
 		});
 	} catch (error) {
-		await services.modelRuntime.settleCredentialWrites();
+		await runtime.settleCredentialWrites();
 		throw error;
 	}
 
 	const { session, extensionsResult } = created;
 	const warnings = [
-		...(!projectTrusted && hasTrustRequiringProjectResources(cwd)
+		...(!trusted && hasTrustRequiringProjectResources(cwd)
 			? [`Project resources in ${cwd} were not loaded because the folder is not trusted.`]
 			: []),
 		...services.diagnostics.map((diagnostic) => diagnostic.message),
@@ -115,26 +130,38 @@ export async function closeWorkerSession(session: AgentSession): Promise<void> {
 	}
 }
 
-async function pickModel(
-	modelRuntime: ModelRuntime,
+const normalize = (text: string): string => text.toLowerCase().replace(/[^a-z0-9]+/g, "");
+
+/** Every query word must appear in `provider/id name`. An exact id wins, then the shortest id. */
+export function resolveModel(
 	query: string | undefined,
-	ctx: ExtensionContext,
-): Promise<WorkerModel> {
-	const parent = ctx.model && modelRuntime.getModel(ctx.model.provider, ctx.model.id);
-	if (!query?.trim() && ctx.model && !parent) {
-		throw new Error(
-			`Model ${ctx.model.provider}/${ctx.model.id} is not registered in the worker's independent runtime. Parent-only provider/model overrides are not inherited.`,
-		);
+	available: readonly WorkerModel[],
+	fallback: WorkerModel | undefined,
+): WorkerModel {
+	const words = (query ?? "").split(/\s+/).map(normalize).filter(Boolean);
+	if (words.length === 0) {
+		if (query?.trim()) throw new Error(`No available model matches "${query}".`);
+		const model = fallback ?? available[0];
+		if (!model) throw new Error("No model available for subagent.");
+		return model;
 	}
-	return resolveModel(query, await modelRuntime.getAvailable(), parent);
+	const exact = words.join("");
+	const rank = (model: WorkerModel): number =>
+		normalize(model.id) === exact || normalize(`${model.provider}/${model.id}`) === exact ? -1 : model.id.length;
+	const [best] = available
+		.filter((model) => words.every((word) => normalize(`${model.provider}/${model.id} ${model.name}`).includes(word)))
+		.sort((a, b) => rank(a) - rank(b));
+	if (!best) throw new Error(`No available model matches "${query}".`);
+	return best;
 }
 
-function cliBuiltinExtensionsNeededBy(tools: string[]) {
-	const usesMcp = tools.some((name) => name === "codemode" || name === "tool_search" || name.startsWith("mcp__"));
+function builtinExtensionsFor(tools: string[]) {
+	const codemode = tools.includes("codemode");
+	const toolSearch = tools.includes("tool_search");
 	return [
-		...(tools.includes("codemode") ? [createCodemodeExtension()] : []),
-		...(tools.includes("tool_search") ? [createToolSearchExtension()] : []),
-		...(usesMcp ? [createMcpExtension()] : []),
+		...(codemode ? [createCodemodeExtension()] : []),
+		...(toolSearch ? [createToolSearchExtension()] : []),
+		...(codemode || toolSearch || tools.some((name) => name.startsWith("mcp__")) ? [createMcpExtension()] : []),
 	];
 }
 
