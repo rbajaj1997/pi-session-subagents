@@ -5,9 +5,34 @@
 		"enabled": true,
 		"rules": {
 			"recommended": true,
+			"complexity": {
+				"noExcessiveCognitiveComplexity": { "level": "error", "options": { "maxAllowedComplexity": 15 } },
+				"noExcessiveLinesPerFunction": { "level": "error", "options": { "maxLines": 80, "skipBlankLines": true } }
+			},
+			"correctness": {
+				"noUnusedVariables": "error",
+				"noUnusedImports": "error",
+				"noUnusedFunctionParameters": "error"
+			},
+			"nursery": {
+				"useExhaustiveSwitchCases": "error",
+				"noFloatingPromises": "error",
+				"noMisusedPromises": "error",
+				"noShadow": "error"
+			},
 			"style": {
 				"useConst": "error",
-				"useNodejsImportProtocol": "off"
+				"useNodejsImportProtocol": "off",
+				"noNonNullAssertion": "error",
+				"noNestedTernary": "error",
+				"noParameterAssign": "error",
+				"useReadonlyClassProperties": "error",
+				"noInferrableTypes": "error"
+			},
+			"suspicious": {
+				"noExplicitAny": "error",
+				"noEvolvingTypes": "error",
+				"noImplicitAnyLet": "error"
 			}
 		}
 	},

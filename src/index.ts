@@ -1,31 +1,35 @@
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { isSubagentTool, TOOL_NAMES } from "./copy";
-import { registerReportDelivery } from "./report";
+import { registerReports } from "./report";
 import { Roster } from "./roster";
-import { subagentTools } from "./tools";
+import { isSubagentTool, subagentTools, TOOL_NAMES } from "./tools";
 import { openInspector } from "./ui/conversation-viewer";
 
 const packageDir = dirname(dirname(fileURLToPath(import.meta.url)));
 
-export default function (pi: ExtensionAPI) {
-	const roster = new Roster(pi);
-
-	function setEnabled(enabled: boolean): void {
+export default function (pi: ExtensionAPI): void {
+	const roster = new Roster(pi, registerReports(pi));
+	const setToolsEnabled = (enabled: boolean): void => {
 		const others = pi.getActiveTools().filter((name) => !isSubagentTool(name));
 		pi.setActiveTools(enabled ? [...others, ...TOOL_NAMES] : others);
-	}
+	};
 
 	// Register via resources_discover (not package.json pi.skills) so workers skip it when this extension is filtered out.
 	pi.on("resources_discover", () => ({ skillPaths: [join(packageDir, "skills")] }));
-
+	pi.on("session_start", async (_event, ctx) => roster.attach(ctx));
+	pi.on("session_shutdown", () => roster.dispose());
 	for (const tool of subagentTools(roster)) pi.registerTool(tool);
-	registerReportDelivery(pi, roster.reports);
 
 	pi.registerCommand("subagents:inspect", {
 		description: "Inspect subagents in a live read-only overlay",
-		getArgumentCompletions: (prefix) => roster.completions(prefix),
+		getArgumentCompletions: (prefix) => {
+			const items = roster
+				.list()
+				.filter((worker) => worker.name.startsWith(prefix))
+				.map((worker) => ({ value: worker.name, label: `${worker.name} [${worker.status}]` }));
+			return items.length > 0 ? items : null;
+		},
 		handler: (args, ctx) => openInspector(ctx, roster.list(), args),
 	});
 
@@ -33,41 +37,27 @@ export default function (pi: ExtensionAPI) {
 		description:
 			"Use 'off' to stop all workers and disable subagent tools, 'on' to re-enable them, or pass a request to ensure they are enabled and send it",
 		handler: async (args, ctx) => {
-			const request = args?.trim() || "";
-			if (!request) {
-				if (ctx.hasUI) ctx.ui.notify("Usage: /subagents off, /subagents on, or /subagents <request>", "info");
-				return;
-			}
-			const command = request.toLowerCase();
-			if (command === "off") {
+			const notify = (message: string): void => {
+				if (ctx.hasUI) ctx.ui.notify(message, "info");
+			};
+			const request = args.trim();
+			if (!request) return notify("Usage: /subagents off, /subagents on, or /subagents <request>");
+			if (request.toLowerCase() === "off") {
 				try {
 					await roster.stopAll();
 				} finally {
 					await ctx.waitForIdle();
-					setEnabled(false);
+					setToolsEnabled(false);
 				}
-				if (ctx.hasUI) ctx.ui.notify("All subagents stopped and subagent tools disabled.", "info");
-				return;
+				return notify("All subagents stopped and subagent tools disabled.");
 			}
 			await ctx.waitForIdle();
-			const active = pi.getActiveTools();
-			if (!TOOL_NAMES.every((name) => active.includes(name))) {
-				setEnabled(true);
-				if (ctx.hasUI)
-					ctx.ui.notify(
-						"Subagent tools on. Use /subagents off to stop all workers and disable the tools.",
-						"info",
-					);
+			if (!TOOL_NAMES.every((name) => pi.getActiveTools().includes(name))) {
+				setToolsEnabled(true);
+				notify("Subagent tools on. Use /subagents off to stop all workers and disable the tools.");
 			}
-			if (command !== "on") pi.sendUserMessage(request);
+			// waitForIdle can resolve while the parent is still finishing its turn, so queue rather than start.
+			if (request.toLowerCase() !== "on") await pi.sendUserMessage(request, { deliverAs: "followUp" });
 		},
-	});
-
-	pi.on("session_start", async (_event, ctx) => {
-		roster.attach(ctx);
-	});
-
-	pi.on("session_shutdown", async () => {
-		await roster.dispose();
 	});
 }

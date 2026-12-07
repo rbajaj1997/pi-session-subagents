@@ -96,15 +96,17 @@ Only the parent uses these tools and the bundled `subagents` skill. Workers do n
 
 | Option | Default | Meaning |
 | --- | --- | --- |
-| `name` | `worker`, `worker-2`, ... | Short name used to address the worker. |
+| `name` | `worker`, `worker-2`, ... | Short name used to address the worker. Names are lowercased, normalized to letters, digits, and hyphens, and given numeric suffixes when needed. |
 | `task` | none | Task to start right away. Without it the worker stays idle. |
-| `model` | parent's model | Fuzzy name or `provider/id`. A query that matches no available model, or has no letters or digits, fails the spawn. |
+| `model` | parent's model | A model ID, `provider/id`, or a fuzzy query. Each query word must match part of the provider, ID, or display name after ignoring case and punctuation. An exact ID or `provider/id` match wins; otherwise the shortest matching ID wins. A query with no match or no letters or digits fails the spawn. |
 | `thinking` | parent's level | `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, or `max`. |
 | `tools` | parent's active tools | Subset of the parent's active tools. Naming a tool the parent does not have active fails the spawn. |
 | `cwd` | parent's cwd | Working directory, absolute or relative to the parent's. It must exist. |
 | `timeoutMs` | no limit | Deadline for the initial task. |
 
 `manage_subagents` with `action: "message"` also accepts `timeoutMs` for the task it starts. It is ignored when the message steers a running worker. A steering message belongs to the current task: if the worker finishes while the message is still being processed, the message starts another turn of that task, and the report waits for it. When a deadline expires, the run is aborted and reported as an error, steering messages it has not read yet are dropped, and the worker stays available for follow-ups.
+
+A registered worker extension command such as `/my-command` can run when starting an assignment. Pi rejects registered extension commands sent as steering to a running worker.
 
 If you press Escape while `spawn_subagent` is still creating a worker, the worker is discarded before its task starts. Once `spawn_subagent` returns, the worker runs on its own until it finishes or you stop it.
 
@@ -126,14 +128,18 @@ For longer results, call `manage_subagents` with `action: "inspect"`, `includeRe
 
 ## Inspection
 
-The main widget and the inspector need the interactive TUI. In RPC mode, use `manage_subagents` with `action: "list"` and `action: "inspect"`. The main widget shows worker status and activity. In fullscreen mode, Pi's default, click a worker in the widget to open its inspector. In regular mode the terminal handles the mouse, so use `/subagents:inspect [name]`. While any worker runs in the TUI, the extension reports up to 60 running workers as OSC 7501 child records (`subagents/<name>`, hashing names longer than 32 bytes or with invalid characters to deterministic collision-free IDs) and keeps Pi's root program status (and OSC 9;4 terminal progress, when enabled) in `working` even after the parent returns to the prompt, while still letting blocking dialogs take precedence. This targets terminals and dashboards that consume OSC 7501 or OSC 9;4 (such as Herdr.app / `herdr-core`, Rex, and Ghostty), not legacy screen-scraping detectors or separate `agent_settled` hooks such as `herdr` 0.9.5. The inspector renders the worker's full session branch, including messages before compaction, with Pi's native assistant, user, custom-message, tool, and summary components. Tool cards use registered renderers, including edit diffs. Inline tool images are off in the inspector.
+The main widget and the inspector need the interactive TUI. In RPC mode, use `manage_subagents` with `action: "list"` and `action: "inspect"`. The main widget shows worker status and activity. In fullscreen mode, Pi's default, click a worker in the widget to open its inspector. In regular mode the terminal handles the mouse, so use `/subagents:inspect [name]`.
+
+In the interactive TUI, the extension writes up to 60 running workers as OSC 7501 child records to stdout when it is a TTY, `TERM` is not `dumb`, and `PI_PROGRAM_STATUS` is not `0`. Each record uses the worker's normalized name as `subagents/<name>` and shows pending tool names or `working`. The extension clears records when workers stop running and replays active records on `SIGCONT`. Pi owns its root program status and OSC 9;4 progress; the extension does not keep them in `working` after the parent returns to the prompt.
+
+The inspector renders the worker's full session branch, including messages before compaction, with Pi's native assistant, user, custom-message, tool, and summary components. Tool cards use registered renderers, including edit diffs. Inline tool images are off in the inspector.
 
 The header shows elapsed time for the current or most recent assignment in whole minutes (`<1m` for the first minute). The cost at the end, for example `~$0.123 total`, is Pi’s estimate across all assignments in that worker session, not a billing total.
 
 - Arrows or `j`/`k` scroll. PageUp/PageDown page. Home/End jump.
 - Scrolling up pauses following. End resumes it.
 - Mouse-wheel scrolling and native click controls work in fullscreen mode.
-- `t` or the configured `app.tools.expand` shortcut expands or collapses tool cards.
+- `t` expands or collapses tool cards. The main session's `app.tools.expand` shortcut does not apply inside the inspector.
 - The configured `app.thinking.toggle` shortcut changes thinking visibility inside the inspector only.
 - In fullscreen mode, left-click outside the inspector to close it without activating the main session. Clicks anywhere inside its frame keep it open. Scrolling and dragging do not dismiss it. Outside drags are consumed rather than passed to the main session and can clear its existing text selection.
 - Escape or `q` closes the inspector without stopping the worker.
@@ -183,24 +189,22 @@ Formatting and linting follow Pi's own Biome setup: tabs, a 120-character line w
 
 The package ships TypeScript source through `pi.extensions`. Pi loads it directly, so no compilation or bundling step is required. Pi-provided imports are peer dependencies, with pinned development copies for local typechecking. There are no additional runtime dependencies.
 
-`npm test` uses Node's built-in test runner with tsx to run the TypeScript tests. The tests use normal imports, and `tsc --noEmit` checks both `src/` and `tests/`. Tests exercise commands, the roster, worker lifecycle and steering, deadlines, report delivery, model selection, result pagination, transcript inspection, the widget, the inspector, and session cleanup. They use a controlled Pi session substitute and temporary directories, without model calls or credentials. Live provider discovery, trust configuration, and interactive TUI behavior still need checks in Pi.
+`npm test` uses Node's built-in test runner and tsx. End-to-end tests load the real extension into Pi through the SDK, drive the tools and commands, and check reports from real worker sessions. Pi's scripted faux provider replaces the LLM. Tests use temporary home, agent, and workspace directories, need no credentials or network, and cost nothing. Separate tests exercise renderers, mouse routing, and OSC output without a real terminal. Live provider and terminal compatibility still need manual checks. `tsc --noEmit` checks both `src/` and `tests/`.
 
 ```text
 skills/
   subagents/SKILL.md        Bundled workflow guidance and examples for the parent model
 src/
   index.ts                  Wiring: tools, commands, skill discovery, session events
-  copy.ts                   Upfront tool copy, rules, and report hints; tool names come from here
   tools.ts                  spawn_subagent and manage_subagents definitions and output formatting
   roster.ts                 The session's workers: naming, spawning, messaging, waiting, stopping
   worker.ts                 One worker and its run; stats and status are derived from its session
-  worker-session.ts         Builds and shuts down a worker's Pi session
+  session.ts                Builds and shuts down worker sessions, resolves directories and models
   report.ts                 Completion reports: model JSON, card, delivery, resend after Escape
-  model-resolver.ts         Model selection
   text.ts                   Plain-text helpers for model-facing strings
   ui/
     widget.ts               Worker list above the editor
-    program-status.ts       OSC 7501 child records and root working/progress coordination
+    program-status.ts       OSC 7501 child records
     conversation-viewer.ts  Framed read-only inspector using Pi's own components
     outside-click.ts        Fullscreen outside-click dismissal for the inspector
 tests/                      TypeScript behavior tests, run with node --test through tsx
