@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.6.0](https://github.com/rbajaj1997/pi-session-subagents/compare/v0.5.0...v0.6.0) (2026-12-07)
+
+
+### ⚠ BREAKING CHANGES
+
+* OSC 7501 no longer keeps Pi’s root program status or progress in working while workers run; per-worker child records remain. The inspector no longer honors custom keybindings for scroll, close, or expand; fixed keys are Esc/q, t, arrows/jk, PgUp/PgDn, and Home/End. Worker extension slash commands are rejected when sent as steering to a running worker. Model queries now match all words in any order, with exact ID first and then shortest ID.
+
+### Code Refactoring
+
+* simplify extension internals ([b7598e6](https://github.com/rbajaj1997/pi-session-subagents/commit/b7598e68db390773ea3f0066223ebcaad4d79491))
+
 ## [0.5.0](https://github.com/rbajaj1997/pi-session-subagents/compare/v0.4.0...v0.5.0) (2026-12-05)
 
 
