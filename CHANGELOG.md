@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.7.0](https://github.com/rbajaj1997/pi-session-subagents/compare/v0.6.0...v0.7.0) (2026-12-10)
+
+
+### Features
+
+* keep root OSC 7501 status working while subagents run ([#15](https://github.com/rbajaj1997/pi-session-subagents/issues/15)) ([4b55789](https://github.com/rbajaj1997/pi-session-subagents/commit/4b557895d2cd80fe5c6593e417faf561dfa30300))
+
 ## [0.6.0](https://github.com/rbajaj1997/pi-session-subagents/compare/v0.5.0...v0.6.0) (2026-12-07)
 
 
