@@ -17,7 +17,7 @@ export default function (pi: ExtensionAPI): void {
 
 	// Register via resources_discover (not package.json pi.skills) so workers skip it when this extension is filtered out.
 	pi.on("resources_discover", () => ({ skillPaths: [join(packageDir, "skills")] }));
-	pi.on("session_start", async (_event, ctx) => roster.attach(ctx));
+	pi.on("session_start", async (event, ctx) => roster.attach(ctx, event.reason === "reload"));
 	pi.on("session_shutdown", () => roster.dispose());
 	for (const tool of subagentTools(roster)) pi.registerTool(tool);
 

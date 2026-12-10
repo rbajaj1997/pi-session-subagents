@@ -130,7 +130,7 @@ For longer results, call `manage_subagents` with `action: "inspect"`, `includeRe
 
 The main widget and the inspector need the interactive TUI. In RPC mode, use `manage_subagents` with `action: "list"` and `action: "inspect"`. The main widget shows worker status and activity. In fullscreen mode, Pi's default, click a worker in the widget to open its inspector. In regular mode the terminal handles the mouse, so use `/subagents:inspect [name]`.
 
-In the interactive TUI, the extension writes up to 60 running workers as OSC 7501 child records to stdout when it is a TTY, `TERM` is not `dumb`, and `PI_PROGRAM_STATUS` is not `0`. Each record uses the worker's normalized name as `subagents/<name>` and shows pending tool names or `working`. The extension clears records when workers stop running and replays active records on `SIGCONT`. Pi owns its root program status and OSC 9;4 progress; the extension does not keep them in `working` after the parent returns to the prompt.
+In the interactive TUI, while any worker runs and `PI_PROGRAM_STATUS` is not `0`, the extension keeps Pi's root OSC 7501 program status in `working` even after the parent returns to the prompt, while letting `blocked` dialogs, `error`, and `clear` pass through unchanged and leaving the main session idle for new messages. When stdout is a TTY and `TERM` is not `dumb`, it also writes up to 60 running workers as OSC 7501 child records to stdout (`subagents/<name>`, showing pending tool names or `working`), clears them when workers stop running, and replays active child records on `SIGCONT`. Pi still owns OSC 9;4 progress.
 
 The inspector renders the worker's full session branch, including messages before compaction, with Pi's native assistant, user, custom-message, tool, and summary components. Tool cards use registered renderers, including edit diffs. Inline tool images are off in the inspector.
 
@@ -204,7 +204,7 @@ src/
   text.ts                   Plain-text helpers for model-facing strings
   ui/
     widget.ts               Worker list above the editor
-    program-status.ts       OSC 7501 child records
+    program-status.ts       OSC 7501 root working hold and child records
     conversation-viewer.ts  Framed read-only inspector using Pi's own components
     outside-click.ts        Fullscreen outside-click dismissal for the inspector
 tests/                      TypeScript behavior tests, run with node --test through tsx

@@ -5,7 +5,7 @@ import { closeWorkerSession, createWorkerSession, resolveCwd } from "./session";
 import { errorText } from "./text";
 import { isSubagentTool } from "./tools";
 import { openInspector } from "./ui/conversation-viewer";
-import { type ChildStatus, childStatus } from "./ui/program-status";
+import { type ProgramStatusSync, programStatus } from "./ui/program-status";
 import { Widget } from "./ui/widget";
 import { Worker } from "./worker";
 
@@ -25,7 +25,7 @@ export type MessageMode = "steer" | "start" | "handled";
 interface View {
 	ctx: ExtensionContext;
 	widget: Widget | undefined;
-	status: ChildStatus;
+	status: ProgramStatusSync;
 }
 
 /** The session's workers, keyed by unique name. */
@@ -40,9 +40,9 @@ export class Roster {
 		private readonly createSession = createWorkerSession,
 	) {}
 
-	attach(ctx: ExtensionContext): void {
+	attach(ctx: ExtensionContext, resume = false): void {
 		this.detach();
-		const status = childStatus(ctx);
+		const status = programStatus(ctx, resume);
 		const widget =
 			ctx.mode === "tui"
 				? new Widget(
