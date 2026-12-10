@@ -63,6 +63,7 @@ export async function setup(
 		env?: Record<string, string>;
 		tools?: string[] | null;
 		parentFactory?: ExtensionFactory;
+		workerTokensPerSecond?: number;
 	} = {},
 ) {
 	const {
@@ -70,6 +71,7 @@ export async function setup(
 		env: extraEnv,
 		tools = ["read", "spawn_subagent", "manage_subagents"],
 		parentFactory,
+		workerTokensPerSecond,
 		...bindings
 	} = options;
 	const { cwd, agentDir, cleanup, assertOffline } = sandbox(t, extraEnv);
@@ -84,6 +86,7 @@ export async function setup(
 	});
 	const worker = fauxProvider({
 		provider: "scripted-worker",
+		...(workerTokensPerSecond === undefined ? {} : { tokensPerSecond: workerTokensPerSecond }),
 		models: [
 			{ id: "small-extended", name: "Compact Scout Extended", reasoning: true },
 			{ id: "small", name: "Compact Scout", reasoning: true },

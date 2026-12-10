@@ -198,9 +198,9 @@ class ConversationViewer implements Component {
 		const height = Math.max(1, this.tui.terminal.rows - 2);
 		this.contentWidth = inner;
 		this.viewportHeight = Math.max(0, height - TOP - BOTTOM);
-		const content = this.history.render(inner);
-		this.historyHeight = content.length;
-		content.push(...(this.streaming?.render(inner) ?? []));
+		const historyLines = this.history.render(inner);
+		this.historyHeight = historyLines.length;
+		const content = [...historyLines, ...(this.streaming?.render(inner) ?? [])];
 		if (content.length === 0) content.push(...new Text("(waiting for transcript...)", 0, 0).render(inner));
 		this.contentHeight = content.length;
 		this.scroll = this.follow ? this.maxScroll() : Math.min(this.scroll, this.maxScroll());

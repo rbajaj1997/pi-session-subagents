@@ -87,7 +87,19 @@ function screen(t: TestContext, regular: boolean, hasRouting: boolean) {
 
 async function mount(
 	t: TestContext,
-	{ regular = false, hasBounds = true, hasRouting = true, mode = "tui" as "tui" | "rpc" } = {},
+	{
+		regular = false,
+		hasBounds = true,
+		hasRouting = true,
+		mode = "tui",
+		workerTokensPerSecond,
+	}: {
+		regular?: boolean;
+		hasBounds?: boolean;
+		hasRouting?: boolean;
+		mode?: "tui" | "rpc";
+		workerTokensPerSecond?: number;
+	} = {},
 ) {
 	initTheme("dark", false);
 	const view = screen(t, regular, hasRouting);
@@ -142,7 +154,7 @@ async function mount(
 			return completion.promise;
 		},
 	};
-	const app = await setup(t, { mode, ui });
+	const app = await setup(t, { mode, ui, workerTokensPerSecond });
 	t.after(() => {
 		for (const overlay of opened) overlay.close();
 	});
@@ -320,6 +332,28 @@ test("the live inspector follows the transcript and End resumes following after 
 	assert.match(rendered(overlay.component), /Last line of the answer/);
 	overlay.component.handleInput?.("\x1b");
 	assert.equal(overlay.closed(), true);
+});
+
+test("streaming inspector content does not accumulate across frames with unchanged history", async (t) => {
+	const app = await mount(t, { workerTokensPerSecond: 20 });
+	const work = heldResponse(`STREAM_MARKER ${"steady output ".repeat(12)}`);
+	app.worker.setResponses([work.respond]);
+	assert.equal((await app.spawn({ name: "scout", task: "Stream a response." })).isError, false);
+	await work.entered;
+	const overlay = await app.open("scout");
+	work.release();
+	const frames: string[] = [];
+	const deadline = Date.now() + 3_000;
+	while (Date.now() < deadline) {
+		const frame = rendered(overlay.component);
+		if (frame.includes("STREAM_MARKER")) {
+			frames.push(frame);
+			if (frames.length === 2) break;
+		}
+		await new Promise((resolve) => setTimeout(resolve, 10));
+	}
+	assert.equal(frames.length, 2, "expected to render multiple frames during streaming");
+	for (const frame of frames) assert.equal(frame.match(/STREAM_MARKER/g)?.length, 1, frame);
 });
 
 test("RPC never shows the widget and points users to tool inspection", async (t) => {
