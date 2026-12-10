@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import { type TestContext, test } from "node:test";
 import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
+import type { ExtensionUIContext, Theme } from "@earendil-works/pi-coding-agent";
+import type { Component, ProgramStatus, Terminal, TUI } from "@earendil-works/pi-tui";
 import { finish, heldResponse, setup, text } from "./helpers/pi";
 
 function capture(t: TestContext, isTTY: boolean) {
@@ -118,4 +120,123 @@ test("OSC 7501 clears the child namespace when the parent shuts down", async (t)
 	await close();
 	assert.equal(records()[0]?.state, "working");
 	assert.deepEqual(records().at(-1), { state: "clear", id: "subagents" });
+});
+
+interface SharedTerminal {
+	terminal: Pick<Terminal, "setProgramStatus">;
+	original: Terminal["setProgramStatus"];
+	received: ProgramStatus[];
+}
+
+async function mountRoot(
+	t: TestContext,
+	options: { mode?: "tui" | "rpc"; env?: Record<string, string>; shared?: SharedTerminal } = {},
+) {
+	const received = options.shared?.received ?? [];
+	const original =
+		options.shared?.original ??
+		((status: ProgramStatus): void => {
+			received.push({ ...status });
+		});
+	const terminal: Pick<Terminal, "setProgramStatus"> = options.shared?.terminal ?? { setProgramStatus: original };
+	const tui = { terminal, requestRender: () => {} } as unknown as TUI;
+	const ui: Partial<ExtensionUIContext> = {
+		setWidget: (_key: string, factory?: string[] | ((uiTui: TUI, theme: Theme) => Component)) => {
+			if (typeof factory === "function") factory(tui, {} as Theme);
+		},
+	};
+	const app = await setup(t, { mode: options.mode ?? "tui", env: options.env, ui });
+	return { ...app, terminal, original, received };
+}
+
+test("OSC 7501 root status stays working while workers run, keeps blocked/error, and stays chattable", async (t) => {
+	const { session, parent, worker, spawn, terminal, received } = await mountRoot(t);
+	terminal.setProgramStatus({ state: "working", app: "pi", message: "main" });
+	const gate = heldResponse("Done.");
+	worker.setResponses([gate.respond]);
+	assert.equal((await spawn({ name: "scout", task: "Work." })).isError, false);
+	await gate.entered;
+
+	terminal.setProgramStatus({ state: "done", app: "pi", message: "main" });
+	terminal.setProgramStatus({ state: "idle", app: "pi" });
+	assert.deepEqual(received, [
+		{ state: "working", app: "pi", message: "main" },
+		{ state: "working", app: "pi" },
+	]);
+
+	assert.equal(session.isIdle, true);
+	parent.appendResponses([fauxAssistantMessage("Still responsive.")]);
+	await session.prompt("Chat while worker runs");
+	assert.equal(session.isIdle, true);
+
+	terminal.setProgramStatus({ state: "blocked", kind: "permission", message: "Allow?", app: "pi" });
+	assert.deepEqual(received.at(-1), { state: "blocked", kind: "permission", message: "Allow?", app: "pi" });
+	terminal.setProgramStatus({ state: "error", message: "Rate limit", app: "pi" });
+	assert.deepEqual(received.at(-1), { state: "error", message: "Rate limit", app: "pi" });
+	terminal.setProgramStatus({ state: "done", app: "pi", message: "main" });
+	assert.deepEqual(received.at(-1), { state: "working", app: "pi", message: "main" });
+
+	const unsubscribe = session.subscribe((event) => {
+		if (event.type === "agent_start") terminal.setProgramStatus({ state: "working", app: "pi", message: "main" });
+		if (event.type === "agent_settled") terminal.setProgramStatus({ state: "done", app: "pi", message: "main" });
+	});
+	t.after(unsubscribe);
+	const beforeFinish = received.length;
+	await finish(session, parent, gate.release);
+	assert.deepEqual(received.slice(beforeFinish), [{ state: "done", app: "pi", message: "main" }]);
+});
+
+test("OSC 7501 root status restores after grace when workers stop without waking the parent", async (t) => {
+	const { session, worker, spawn, terminal, received } = await mountRoot(t);
+	t.mock.timers.enable({ apis: ["setTimeout"] });
+	const gate = heldResponse("Done.");
+	worker.setResponses([gate.respond]);
+	assert.equal((await spawn({ name: "scout", task: "Work." })).isError, false);
+	await gate.entered;
+
+	terminal.setProgramStatus({ state: "done", app: "pi", message: "main" });
+	assert.equal(received.at(-1)?.state, "working");
+
+	await session.prompt("/subagents off");
+	t.mock.timers.tick(99);
+	assert.equal(received.at(-1)?.state, "working");
+	t.mock.timers.tick(1);
+	assert.deepEqual(received.at(-1), { state: "done", app: "pi", message: "main" });
+});
+
+test("OSC 7501 root status cleans up on shutdown, preserves errors on reload, and skips RPC/disabled", async (t) => {
+	const first = await mountRoot(t);
+	assert.notEqual(first.terminal.setProgramStatus, first.original);
+	const gate = heldResponse("Done.");
+	first.worker.setResponses([gate.respond]);
+	assert.equal((await first.spawn({ name: "scout", task: "Work." })).isError, false);
+	await gate.entered;
+	first.terminal.setProgramStatus({ state: "done", app: "pi", message: "main" });
+	assert.equal(first.received.at(-1)?.state, "working");
+
+	await first.close();
+	assert.equal(first.terminal.setProgramStatus, first.original);
+	assert.deepEqual(first.received.at(-1), { state: "done", app: "pi", message: "main" });
+
+	const beforeReload = await mountRoot(t);
+	beforeReload.terminal.setProgramStatus({ state: "error", message: "Boom", app: "pi" });
+	await beforeReload.close();
+	const reloaded = await mountRoot(t, {
+		shared: { terminal: beforeReload.terminal, original: beforeReload.original, received: beforeReload.received },
+	});
+	await reloaded.session.extensionRunner.emit({ type: "session_start", reason: "reload" });
+	const next = heldResponse("Done.");
+	reloaded.worker.setResponses([next.respond]);
+	assert.equal((await reloaded.spawn({ name: "scout", task: "Work." })).isError, false);
+	await next.entered;
+	assert.ok(reloaded.received.length > 0);
+	assert.ok(reloaded.received.every((status) => status.state === "error" && status.message === "Boom"));
+
+	for (const gateMode of ["RPC", "PI_PROGRAM_STATUS=0"] as const) {
+		const skipped = await mountRoot(t, {
+			mode: gateMode === "RPC" ? "rpc" : "tui",
+			env: gateMode === "PI_PROGRAM_STATUS=0" ? { PI_PROGRAM_STATUS: "0" } : {},
+		});
+		assert.equal(skipped.terminal.setProgramStatus, skipped.original);
+	}
 });
