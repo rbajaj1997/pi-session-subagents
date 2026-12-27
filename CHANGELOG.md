@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.8.0](https://github.com/rbajaj1997/pi-session-subagents/compare/v0.7.0...v0.8.0) (2026-12-27)
+
+
+### Features
+
+* stay off inside Orca and T3 Code ([#17](https://github.com/rbajaj1997/pi-session-subagents/issues/17)) ([3560fae](https://github.com/rbajaj1997/pi-session-subagents/commit/3560faea975ce645e26b4020cdb5668b19ec73ea))
+
 ## [0.7.0](https://github.com/rbajaj1997/pi-session-subagents/compare/v0.6.0...v0.7.0) (2026-12-10)
 
 
