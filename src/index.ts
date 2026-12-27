@@ -8,7 +8,12 @@ import { openInspector } from "./ui/conversation-viewer";
 
 const packageDir = dirname(dirname(fileURLToPath(import.meta.url)));
 
+// Orca and T3 Code have their own agent UIs, so the extension stays off in their chats and terminals.
+const insideOrcaOrT3Code = (env: NodeJS.ProcessEnv): boolean =>
+	Boolean(env.ORCA_STRUCTURED_SESSION || env.ORCA_PANE_KEY || env.T3CODE_THREAD_ID || env.TERM_PROGRAM === "t3code");
+
 export default function (pi: ExtensionAPI): void {
+	if (insideOrcaOrT3Code(process.env)) return;
 	const roster = new Roster(pi, registerReports(pi));
 	const setToolsEnabled = (enabled: boolean): void => {
 		const others = pi.getActiveTools().filter((name) => !isSubagentTool(name));

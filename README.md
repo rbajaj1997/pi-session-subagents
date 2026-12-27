@@ -160,6 +160,8 @@ This opens the worker's conversation as a normal session. A prompt typed there c
 
 There is no package-specific configuration file or role library. Workers are configured per spawn (see [Worker options](#worker-options)).
 
+The extension does not load inside Orca or T3 Code, in their chats or their terminals. It checks for `ORCA_STRUCTURED_SESSION`, `ORCA_PANE_KEY`, `T3CODE_THREAD_ID`, or `TERM_PROGRAM=t3code`. A `pi` process started from one of these apps inherits these variables, so the extension is off there too.
+
 Each worker has its own `ModelRuntime`, separate from the parent's and from other workers'. It discovers configured credentials, providers, and extensions for its working directory, and registers the providers its extensions declare before its model is chosen, so a model from an extension provider works on the first spawn. A worker's provider registrations do not affect other workers and end with it. Credentials come from the shared `auth.json`, which Pi writes under a file lock. Removing a worker waits for its credential writes, such as an OAuth token refresh. Parent-only runtime keys, virtual models, provider registrations, and tool implementations are not copied. A resolved model missing from the worker runtime causes creation to fail.
 
 A worker in the parent's working directory uses the parent's project trust decision. A worker in another directory loads that directory's project settings, extensions, skills, and MCP servers only if `~/.pi/agent/trust.json` has a saved yes for it or a parent directory, for example from `/trust`. Workers never show the trust prompt. When untrusted project resources are skipped, the spawn result lists a warning.

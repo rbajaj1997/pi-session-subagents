@@ -39,10 +39,30 @@ test("a real worker reports once, wakes the parent, and leaves a reopenable conv
 	assert.equal(reopened.getHeader()?.parentSession, session.sessionManager.getSessionFile());
 });
 
+for (const [host, env] of [
+	["Orca chat", { ORCA_STRUCTURED_SESSION: "1" }],
+	["an Orca terminal", { ORCA_PANE_KEY: "pane-1" }],
+	["T3 Code chat", { T3CODE_THREAD_ID: "thread-1" }],
+	["a T3 Code terminal", { TERM_PROGRAM: "t3code" }],
+] as const) {
+	test(`inside ${host}, the extension adds no tools, commands, or skill`, async (t) => {
+		const { session } = await setup(t, { tools: null, env });
+		const names = session.getAllTools().map((tool) => tool.name);
+		assert.ok(!names.includes("spawn_subagent") && !names.includes("manage_subagents"));
+		assert.deepEqual(
+			session.extensionRunner.getRegisteredCommands().filter((command) => command.name.startsWith("subagents")),
+			[],
+		);
+		assert.doesNotMatch(session.systemPrompt, /subagents\/SKILL\.md/);
+	});
+}
+
 test("delegation is available by default, and named idle workers make no model calls or session files", async (t) => {
 	const { session, worker, spawn, manage } = await setup(t, { tools: null });
 	const enabled = session.getActiveToolNames();
 	assert.ok(enabled.includes("spawn_subagent") && enabled.includes("manage_subagents"));
+	const commands = session.extensionRunner.getRegisteredCommands().map((command) => command.name);
+	assert.ok(commands.includes("subagents") && commands.includes("subagents:inspect"));
 	assert.match(session.systemPrompt, /subagents\/SKILL\.md/);
 	assert.match(text(await spawn({ name: "QA Team" })), /Spawned qa-team .*idle and ready/);
 	assert.match(text(await spawn({ name: "QA Team" })), /Spawned qa-team-2 .*idle and ready/);
