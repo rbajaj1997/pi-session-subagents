@@ -42,7 +42,18 @@ type ToolView = {
 	durationMs?: number;
 };
 
-export async function openInspector(ctx: ExtensionContext, workers: Worker[], name: string | undefined): Promise<void> {
+/**
+ * Pi has no getter for the label set by `ctx.ui.setHiddenThinkingLabel`, so an extension that sets it also emits
+ * the same value (`string | undefined`, undefined restores Pi's default) on this `pi.events` channel.
+ */
+export const HIDDEN_THINKING_LABEL_EVENT = "ui:hidden-thinking-label";
+
+export async function openInspector(
+	ctx: ExtensionContext,
+	workers: Worker[],
+	name: string | undefined,
+	hiddenThinkingLabel: string | undefined,
+): Promise<void> {
 	if (ctx.mode !== "tui") {
 		if (ctx.hasUI)
 			ctx.ui.notify(
@@ -67,7 +78,7 @@ export async function openInspector(ctx: ExtensionContext, workers: Worker[], na
 	let viewer: ConversationViewer | undefined;
 	await ctx.ui.custom<void>(
 		(tui, theme, keybindings, done) => {
-			viewer = new ConversationViewer(tui, selectedWorker, theme, keybindings, () => done());
+			viewer = new ConversationViewer(tui, selectedWorker, theme, keybindings, hiddenThinkingLabel, () => done());
 			return viewer;
 		},
 		{
@@ -103,6 +114,7 @@ class ConversationViewer implements Component {
 		private readonly worker: Worker,
 		private readonly theme: Theme,
 		private readonly keybindings: KeybindingsManager,
+		private readonly hiddenThinkingLabel: string | undefined,
 		private readonly done: () => void,
 	) {
 		const session = worker.session;
@@ -263,7 +275,7 @@ class ConversationViewer implements Component {
 			undefined,
 			this.hideThinking,
 			getMarkdownTheme(),
-			undefined,
+			this.hiddenThinkingLabel,
 			0,
 			this.worker.session.extensionRunner.getMarkdownTransformers(),
 		);
@@ -355,7 +367,7 @@ class ConversationViewer implements Component {
 					message,
 					this.hideThinking,
 					theme,
-					undefined,
+					this.hiddenThinkingLabel,
 					0,
 					transformers,
 					id,

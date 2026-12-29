@@ -141,6 +141,7 @@ The header shows elapsed time for the current or most recent assignment in whole
 - Mouse-wheel scrolling and native click controls work in fullscreen mode.
 - `t` expands or collapses tool cards. The main session's `app.tools.expand` shortcut does not apply inside the inspector.
 - The configured `app.thinking.toggle` shortcut changes thinking visibility inside the inspector only.
+- Hidden thinking shows Pi's default `Thinking...` label. Pi has no API to read the label that extensions set with `ctx.ui.setHiddenThinkingLabel`. If your extension sets one, also emit the same value with `pi.events.emit("ui:hidden-thinking-label", label)`. An empty label hides thinking completely, and `undefined` restores the default. The inspector reads the latest value when it opens.
 - In fullscreen mode, left-click outside the inspector to close it without activating the main session. Clicks anywhere inside its frame keep it open. Scrolling and dragging do not dismiss it. Outside drags are consumed rather than passed to the main session and can clear its existing text selection.
 - Escape or `q` closes the inspector without stopping the worker.
 

@@ -4,7 +4,7 @@ import type { DeliverReport } from "./report";
 import { closeWorkerSession, createWorkerSession, resolveCwd } from "./session";
 import { errorText } from "./text";
 import { isSubagentTool } from "./tools";
-import { openInspector } from "./ui/conversation-viewer";
+import { HIDDEN_THINKING_LABEL_EVENT, openInspector } from "./ui/conversation-viewer";
 import { type ProgramStatusSync, programStatus } from "./ui/program-status";
 import { Widget } from "./ui/widget";
 import { Worker } from "./worker";
@@ -33,12 +33,18 @@ export class Roster {
 	private readonly workers = new Map<string, Worker>();
 	private view: View | undefined;
 	private disposed = false;
+	/** The main UI's hidden-thinking label, as last announced by another extension. */
+	private hiddenThinkingLabel: string | undefined;
 
 	constructor(
 		private readonly pi: ExtensionAPI,
 		private readonly deliverReport: DeliverReport,
 		private readonly createSession = createWorkerSession,
-	) {}
+	) {
+		pi.events.on(HIDDEN_THINKING_LABEL_EVENT, (label) => {
+			this.hiddenThinkingLabel = typeof label === "string" ? label : undefined;
+		});
+	}
 
 	attach(ctx: ExtensionContext, resume = false): void {
 		this.detach();
@@ -49,7 +55,7 @@ export class Roster {
 						ctx,
 						() => this.list(),
 						(name) =>
-							openInspector(ctx, this.list(), name).catch((error: unknown) =>
+							this.inspect(ctx, name).catch((error: unknown) =>
 								ctx.ui.notify(`Could not open ${name}: ${errorText(error)}`, "error"),
 							),
 						() => status.sync(this.list()),
@@ -61,6 +67,10 @@ export class Roster {
 
 	list(): Worker[] {
 		return [...this.workers.values()].sort((a, b) => a.createdAt - b.createdAt);
+	}
+
+	inspect(ctx: ExtensionContext, name: string | undefined): Promise<void> {
+		return openInspector(ctx, this.list(), name, this.hiddenThinkingLabel);
 	}
 
 	find(name: string): Worker {

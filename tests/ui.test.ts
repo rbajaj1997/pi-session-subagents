@@ -3,6 +3,7 @@ import { type TestContext, test } from "node:test";
 import { stripVTControlCharacters } from "node:util";
 import { fauxAssistantMessage, fauxThinking, fauxToolCall } from "@earendil-works/pi-ai";
 import {
+	type ExtensionFactory,
 	type ExtensionUIContext,
 	initTheme,
 	type KeybindingsManager,
@@ -93,12 +94,14 @@ async function mount(
 		hasRouting = true,
 		mode = "tui",
 		workerTokensPerSecond,
+		parentFactory,
 	}: {
 		regular?: boolean;
 		hasBounds?: boolean;
 		hasRouting?: boolean;
 		mode?: "tui" | "rpc";
 		workerTokensPerSecond?: number;
+		parentFactory?: ExtensionFactory;
 	} = {},
 ) {
 	initTheme("dark", false);
@@ -154,7 +157,7 @@ async function mount(
 			return completion.promise;
 		},
 	};
-	const app = await setup(t, { mode, ui, workerTokensPerSecond });
+	const app = await setup(t, { mode, ui, workerTokensPerSecond, parentFactory });
 	t.after(() => {
 		for (const overlay of opened) overlay.close();
 	});
@@ -439,6 +442,43 @@ test("the inspector can hide thinking without changing the parent and uses nativ
 	overlay.component.handleInput?.("x");
 	assert.doesNotMatch(rendered(overlay.component), /A private thought/);
 	assert.equal(app.session.settingsManager.getHideThinkingBlock(), previous);
+	await finish(app.session, app.parent, work.release);
+});
+
+test("hidden thinking uses the label another extension announces, and a blank label hides it completely", async (t) => {
+	let announce = (_label: string | undefined) => {};
+	const app = await mount(t, {
+		parentFactory: (pi) => {
+			announce = (label) => pi.events.emit("ui:hidden-thinking-label", label);
+		},
+	});
+	const work = heldResponse("Finished.");
+	app.worker.setResponses([
+		fauxAssistantMessage([fauxThinking("A private thought."), fauxToolCall("read", { path: "missing-note" })]),
+		work.respond,
+	]);
+	assert.equal((await app.spawn({ name: "scout", task: "Read a note." })).isError, false);
+	await work.entered;
+	const hiddenView = async () => {
+		const overlay = await app.open("scout");
+		overlay.component.handleInput?.("x");
+		const content = rendered(overlay.component);
+		overlay.close();
+		return content;
+	};
+
+	assert.match(await hiddenView(), /Thinking\.\.\./);
+	announce("Reasoning");
+	assert.match(await hiddenView(), /Reasoning/);
+	announce("");
+	const blank = await app.open("scout");
+	blank.component.handleInput?.("x");
+	assert.doesNotMatch(rendered(blank.component), /Thinking\.\.\.|Reasoning|A private thought/);
+	blank.component.handleInput?.("x");
+	assert.match(rendered(blank.component), /A private thought/);
+	blank.close();
+	announce(undefined);
+	assert.match(await hiddenView(), /Thinking\.\.\./);
 	await finish(app.session, app.parent, work.release);
 });
 

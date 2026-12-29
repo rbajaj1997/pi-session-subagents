@@ -4,7 +4,6 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { registerReports } from "./report";
 import { Roster } from "./roster";
 import { isSubagentTool, subagentTools, TOOL_NAMES } from "./tools";
-import { openInspector } from "./ui/conversation-viewer";
 
 const packageDir = dirname(dirname(fileURLToPath(import.meta.url)));
 
@@ -35,7 +34,7 @@ export default function (pi: ExtensionAPI): void {
 				.map((worker) => ({ value: worker.name, label: `${worker.name} [${worker.status}]` }));
 			return items.length > 0 ? items : null;
 		},
-		handler: (args, ctx) => openInspector(ctx, roster.list(), args),
+		handler: (args, ctx) => roster.inspect(ctx, args),
 	});
 
 	pi.registerCommand("subagents", {
