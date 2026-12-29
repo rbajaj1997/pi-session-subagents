@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.8.1](https://github.com/rbajaj1997/pi-session-subagents/compare/v0.8.0...v0.8.1) (2026-12-29)
+
+
+### Bug Fixes
+
+* respect the main UI's hidden-thinking label in the inspector ([#19](https://github.com/rbajaj1997/pi-session-subagents/issues/19)) ([e98f425](https://github.com/rbajaj1997/pi-session-subagents/commit/e98f425e66535fdff6287050feaf836820169272))
+
 ## [0.8.0](https://github.com/rbajaj1997/pi-session-subagents/compare/v0.7.0...v0.8.0) (2026-12-27)
 
 
